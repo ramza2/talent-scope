@@ -40,6 +40,12 @@ import {
 } from '@/api/projectReviewDisplay'
 import { DiffEvidenceGroups } from '@/pages/analysisDiffEvidence'
 import { AnalysisRecoveryPanel } from '@/pages/AnalysisRecoveryPanel'
+import {
+  hasPartialProjectAnalysis,
+  PARTIAL_PROJECT_TITLE,
+  PARTIAL_PROJECT_DESCRIPTION,
+  PARTIAL_PROJECT_CONFIRM_DESCRIPTION,
+} from '@/api/projectPartialNotice'
 import { ProjectPptxSourceLocations } from '@/pages/projectPptxSourceLocations'
 import { readAnalysesReturnTo } from '@/pages/analysesListState'
 import {
@@ -701,6 +707,7 @@ export function AnalysisDetailPage() {
   const counts = entityScopedChangeCounts ?? analysis.counts
   const tabPendingCount = entityScopedPending
   const tabReviewedCount = entityScopedReviewed
+  const partialProject = hasPartialProjectAnalysis(analysis.status, analysis.candidate_json)
   const docLabels = analysis.documents.map((d) => {
     const type = d.document_type_name || d.document_type_code
     const ver = d.version_no != null ? ` v${d.version_no}` : ''
@@ -788,6 +795,16 @@ export function AnalysisDetailPage() {
           </Space>
         </Space>
       </Space>
+
+      {partialProject ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={PARTIAL_PROJECT_TITLE}
+          description={PARTIAL_PROJECT_DESCRIPTION}
+        />
+      ) : null}
 
       {analysis.status === 'DEFERRED' ? (
         <Alert
@@ -1066,6 +1083,15 @@ export function AnalysisDetailPage() {
         okText="확정"
         destroyOnHidden
       >
+        {partialProject ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={PARTIAL_PROJECT_TITLE}
+            description={PARTIAL_PROJECT_CONFIRM_DESCRIPTION}
+          />
+        ) : null}
         <Typography.Paragraph>
           승인된 AI 분석 결과를 운영 프로필에 반영합니다.
         </Typography.Paragraph>
