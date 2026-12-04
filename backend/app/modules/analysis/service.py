@@ -107,6 +107,10 @@ from app.modules.analysis.diff_engine import DiffSpec, build_diffs
 from app.modules.analysis.normalize import normalize_candidate
 from app.modules.analysis.repository import AnalysisRepository
 from app.modules.analysis.project_partial import ProjectPartialRecovery
+from app.modules.analysis.docx_native_project_authority import (
+    NativeDocxProjectAuthority,
+    bind_native_docx_project_authority,
+)
 from app.modules.analysis.execution_guard import AnalysisAttemptSuperseded, lock_current_attempt
 from app.modules.analysis.token_budget import (
     PromptChatBudget,
@@ -924,6 +928,25 @@ class AnalysisService:
                 else None
             )
 
+            native_docx_authority: NativeDocxProjectAuthority | None = None
+            if (
+                getattr(self.settings, "analysis_docx_native_inventory_enabled", False)
+                and claimed.prompt_version == "profile-extract-v25"
+                and len(claimed.documents) == 1
+                and (claimed.documents[0].extension or "").lower().lstrip(".") == "docx"
+                and (claimed.documents[0].document_type_code or "").upper()
+                in {"DOC-CAREER", "DOC-RESUME"}
+            ):
+                native_docx_authority = self._load_native_docx_authority(
+                    claimed.documents[0], prompt_source.page_texts
+                )
+                logger.info(
+                    "analysis docx native inventory run_id=%s active=%s rows=%s",
+                    run_id,
+                    native_docx_authority is not None,
+                    len(native_docx_authority.rows) if native_docx_authority else 0,
+                )
+
             def _load_base_snapshot() -> dict[str, Any] | None:
                 if claimed.base_profile_version is None:
                     raise AIProviderError("missing base_profile_version")
@@ -994,6 +1017,8 @@ class AnalysisService:
                             base_log=base_log,
                             vlm_pages=bundle.total_vlm_pages,
                             partial_recovery=partial_recovery,
+                            **({"native_docx_authority": native_docx_authority}
+                               if native_docx_authority is not None else {}),
                         )
                     else:
                         candidate = self._extract_staged_candidate(
@@ -1080,7 +1105,28 @@ class AnalysisService:
                         or core_structured_entity_count(candidate) <= 1
                     ):
                         raise InsufficientCandidateError()
+                if native_docx_authority is not None:
+                    # No silently incomplete native result after final guards.
+                    if not native_docx_authority.preserves_roots(candidate):
+                        raise InsufficientCandidateError()
+                    if candidate_needs_llm_retry(
+                        candidate, documents=claimed.documents,
+                        source_char_count=source_char_count,
+                    ):
+                        raise InsufficientCandidateError()
                 specs = build_diffs(candidate, base_snap)
+                if native_docx_authority is not None:
+                    review_paths = {
+                        f"projects[{i}]" for i in native_docx_authority.review_indexes()
+                    }
+                    for spec in specs:
+                        if (
+                            spec.entity_type == "PROJECT"
+                            and spec.candidate_path in review_paths
+                            and spec.change_type == "NEW"
+                            and spec.field_name is None
+                        ):
+                            spec.change_type = "REVIEW"
                 if claimed.prompt_version == SOURCE_FIRST_V30_PROMPT_VERSION:
                     # Reuse v25 candidate for PROFILE/EMPLOYMENT/etc. Native PDF
                     # replaces PROJECT only if all source checks pass.
@@ -1126,6 +1172,8 @@ class AnalysisService:
                 project_partial=(
                     partial_recovery.metadata() if partial_recovery is not None else None
                 ),
+                **({"native_docx_metadata": native_docx_authority.metadata()}
+                   if native_docx_authority is not None else {}),
             )
         except AnalysisAttemptSuperseded as exc:
             self.db.rollback()
@@ -1138,6 +1186,47 @@ class AnalysisService:
                 run_id, exc, actor_user_id=actor_user_id,
                 expected_started_at=claimed.started_at,
             )
+
+    def _load_native_docx_authority(
+        self,
+        doc: DocumentSnapshot,
+        page_texts: dict[tuple[str, int], str] | None,
+    ) -> NativeDocxProjectAuthority | None:
+        # Optional source verification: bounded read, never writes originals.
+        if not page_texts or not doc.storage_key or not doc.pages:
+            return None
+        if any(not page.extracted_text for page in doc.pages):
+            return None
+        original = {page.page_no: page.extracted_text or "" for page in doc.pages}
+        if len(original) != len(doc.pages):
+            return None
+        prompt_pages = {
+            page_no: text for (doc_id, page_no), text in page_texts.items()
+            if doc_id == str(doc.id)
+        }
+        if set(original) != set(prompt_pages):
+            return None
+        try:
+            obj = self.storage.get(doc.storage_key)
+            try:
+                data = bytearray()
+                for chunk in obj.iter_chunks():
+                    if len(data) + len(chunk) > 32 * 1024 * 1024:
+                        return None
+                    data.extend(chunk)
+            finally:
+                obj.close()
+            return bind_native_docx_project_authority(
+                bytes(data), document_id=str(doc.id),
+                original_pages=original, prompt_pages=prompt_pages,
+                max_quote_chars=int(self.settings.analysis_max_quote_chars),
+            )
+        except Exception as exc:
+            logger.warning(
+                "analysis docx native inventory unavailable error_type=%s",
+                type(exc).__name__,
+            )
+            return None
 
     def _extract_single_candidate(
         self,
@@ -1761,6 +1850,7 @@ class AnalysisService:
         precomputed_core: ProfileCandidateDocument | None = None,
         core_length_presplit: bool = False,
         partial_recovery: ProjectPartialRecovery | None = None,
+        native_docx_authority: NativeDocxProjectAuthority | None = None,
     ) -> ProfileCandidateDocument:
         """Compact staged extraction (v8+): aliases + short keys; max 1 recovery.
 
@@ -3508,12 +3598,21 @@ class AnalysisService:
             )
 
         projects_doc = _run_projects_adaptive()
+        if native_docx_authority is not None:
+            raw_project_count = len(projects_doc.projects)
+            projects_doc = native_docx_authority.assemble(projects_doc)
+            logger.info(
+                "analysis docx native inventory assembly run_id=%s llm_projects=%s "
+                "native_projects=%s review_rows=%s",
+                base_log.get("analysis_run_id"), raw_project_count,
+                len(projects_doc.projects), len(native_docx_authority.review_indexes()),
+            )
         document_extension_by_id = {
             str(doc.id): str(doc.extension or "").lower().lstrip(".")
             for doc in documents
             if getattr(doc, "extension", None)
         }
-        if prompt.project_page_recall_split:
+        if prompt.project_page_recall_split and native_docx_authority is None:
             projects_doc, kosa_recall = supplement_kosa_table_projects(
                 projects_doc,
                 page_texts=page_texts,
@@ -3549,7 +3648,8 @@ class AnalysisService:
         project_second_count = 0
         project_supplemented = 0
         if (
-            (not used_project_adaptive_split)
+            native_docx_authority is None
+            and (not used_project_adaptive_split)
             and prompt.recover_project_recall_second_pass
             and recovery_budget > 0
             and call_count < 3
@@ -3599,7 +3699,7 @@ class AnalysisService:
 
         # After second-pass (or when it is skipped): re-validate DOCX career /
         # resume project tables so employment fakes cannot reappear. No LLM.
-        if prompt.project_page_recall_split:
+        if prompt.project_page_recall_split and native_docx_authority is None:
             projects_doc, docx_recall = supplement_docx_career_table_projects(
                 projects_doc,
                 page_texts=page_texts,
@@ -3798,6 +3898,7 @@ class AnalysisService:
         source_first_fallback: str | None = None,
         expected_started_at: datetime | None,
         project_partial: dict[str, Any] | None = None,
+        native_docx_metadata: dict[str, Any] | None = None,
     ) -> str:
         run = lock_current_attempt(self.db, run_id, expected_started_at)
 
@@ -3818,6 +3919,8 @@ class AnalysisService:
         # schema. Normalizations of raw LLM output cannot create this key.
         if project_partial is not None:
             candidate_json["project_analysis_partial"] = project_partial
+        if native_docx_metadata is not None:
+            candidate_json["docx_native_project_inventory"] = native_docx_metadata
         self.repo.mark_reviewing(
             run,
             candidate_json=candidate_json,
@@ -3832,6 +3935,13 @@ class AnalysisService:
                 "diff_count": len(specs),
                 "overall_confidence": float(confidence) if confidence is not None else None,
                 **({"project_analysis_partial": project_partial} if project_partial is not None else {}),
+                **({
+                    "docx_native_project_inventory": {
+                        "mode": native_docx_metadata["mode"],
+                        "row_count": native_docx_metadata["row_count"],
+                        "review_row_count": native_docx_metadata["review_row_count"],
+                    },
+                } if native_docx_metadata is not None else {}),
                 "source_first_v30_fallback_class": (
                     source_first_fallback
                     if prior_prompt_version == SOURCE_FIRST_V30_PROMPT_VERSION
