@@ -3687,9 +3687,28 @@ class AnalysisService:
                     chunk_index=index,
                 )
 
+            # Count only server-defined reasons. No response text, row IDs,
+            # code values or evidence fragments in diagnostics.
+            relation_recovery_counts: dict[str, int] = {}
+            recovered_batches = 0
+
+            def _record_relation_diagnostics(index: int, counts: dict[str, int]) -> None:
+                nonlocal recovered_batches
+                if not counts:
+                    return
+                recovered_batches += 1
+                for reason, count in counts.items():
+                    relation_recovery_counts[reason] = relation_recovery_counts.get(reason, 0) + count
+                logger.warning(
+                    "analysis native row relation response recovered run_id=%s "
+                    "batch=%s counts=%s",
+                    base_log.get("analysis_run_id"), index, counts,
+                )
+
             try:
                 classifications = classify_native_batches(
                     native_relation_batches, call=_classify_batch,
+                    on_diagnostics=_record_relation_diagnostics,
                 )
                 projects_doc = assemble_row_relations(
                     native_docx_authority, classifications,
@@ -3706,7 +3725,8 @@ class AnalysisService:
             logger.info(
                 "analysis native row relations run_id=%s mode=V43_ROW_RELATIONS "
                 "batches=%s project_calls=%s rows=%s jobs=%s skills=%s expertise=%s "
-                "business_domains=%s customer_types=%s",
+                "business_domains=%s customer_types=%s "
+                "response_status=%s recovered_batches=%s recovery_counts=%s",
                 base_log.get("analysis_run_id"), len(native_relation_batches),
                 project_split_calls, len(projects_doc.projects),
                 sum(len(p.jobs) for p in projects_doc.projects),
@@ -3714,6 +3734,8 @@ class AnalysisService:
                 sum(len(p.expertise) for p in projects_doc.projects),
                 sum(len(p.business_domains) for p in projects_doc.projects),
                 sum(len(p.customer_types) for p in projects_doc.projects),
+                "RECOVERED_RESPONSE" if recovered_batches else "COMPLETE_RESPONSE",
+                recovered_batches, relation_recovery_counts,
             )
         else:
             projects_doc = _run_projects_adaptive()
