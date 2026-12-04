@@ -43,6 +43,7 @@ class NativeProjectRow:
     end_date: str | None
     title_requires_review: bool
     period_requires_review: bool
+    source_cells: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -213,6 +214,7 @@ def extract_native_project_tables(docx_bytes: bytes) -> tuple[NativeProjectTable
             accepted.append(NativeProjectRow(
                 ti, ri, title, period, value("customer"), value("company"),
                 value("role"), value("duty"), start, end, title_review, period_review,
+                tuple(dict.fromkeys(text for text, merge, _ in grid if text and merge != "continue")),
             ))
         if accepted or rejected:
             result.append(NativeProjectTable(ti, tuple(accepted), tuple(rejected)))
