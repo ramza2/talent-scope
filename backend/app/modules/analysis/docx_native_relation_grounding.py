@@ -123,7 +123,15 @@ def assemble_row_relations(
     active = [c for c in codes if catalog.get(c.code) == (c.code_type, True)
               and getattr(c, "is_active", False)]
     literals = _catalog_literals(active, aliases)
-    tech_literals = _leaf_tech_unique_literals(active, aliases)
+    # Keep actual leaf technologies; a catalog grouping node is not a skill.
+    tech_parents = {c.parent_code for c in active
+                    if c.code_type == "TECH" and getattr(c, "parent_code", None)}
+    tech_literals = {
+        code: [name for name in names
+               if " ".join(name.casefold().split()) not in {"rag", "llm", "vlm", "ai agent"}]
+        for code, names in _leaf_tech_unique_literals(active, aliases).items()
+        if code not in tech_parents
+    }
     base = authority.assemble(ProfileCandidateDocument())
     projects = []
     for bound, proposal, project in zip(authority.rows, proposals, base.projects, strict=True):
