@@ -36,6 +36,60 @@ def _quote(text: str, value: str) -> str | None:
     return text[indexes[start]:indexes[start + len(key) - 1] + 1]
 
 
+def _terminal_day_digit_loss_hit(
+    row: NativeProjectRow, *,
+    section: Mapping[int, str],
+    original_pages: Mapping[int, str],
+    prompt_pages: Mapping[int, str],
+) -> list[tuple[int, str]] | None:
+    """V42-D5B: tolerate one missing terminal day digit in PDF extraction.
+
+    The authoritative period remains the native OOXML value. This is not
+    fuzzy date matching: the complete start date, separator, and all other
+    end-date characters must match. Require a unique complete project title
+    and unique period fragments in the inventory, on the same page. Never
+    manufacture a full-date Evidence quote from the shortened page text.
+    """
+    if row.period_requires_review or not row.start_date or not row.end_date:
+        return None
+    period = _compact(row.period_raw)
+    # Narrow initial scope: the reproduced full-day dotted range.
+    match = re.fullmatch(
+        r"(\d{4}\.\d{2}\.\d{2})~(\d{4}\.\d{2}\.\d{2})", period
+    )
+    if not match:
+        return None
+    start, end = match.groups()
+    shortened = period[:-1]
+    short_end = end[:-1]
+    title = _compact(row.project_name_raw)
+    if row.title_requires_review or not title:
+        return None
+    # If the complete ending date is present anywhere, do not reinterpret
+    # another shorter occurrence as a rendering loss.
+    if any(end in _compact(text) for text in original_pages.values()):
+        return None
+    compact_section = {n: _compact(text) for n, text in section.items()}
+    if (
+        sum(text.count(title) for text in compact_section.values()) != 1
+        or sum(text.count(start) for text in compact_section.values()) != 1
+        or sum(text.count(short_end) for text in compact_section.values()) != 1
+    ):
+        return None
+    for n, text in compact_section.items():
+        # Reject a different full day (e.g. ...31), a longer numeric token,
+        # or any extra characters inside the range.
+        pattern = rf"(?<!\d){re.escape(shortened)}(?!\d)"
+        if not re.search(pattern, text):
+            continue
+        if not re.search(pattern, _compact(prompt_pages.get(n, ""))):
+            continue
+        quote = _quote(section[n], row.project_name_raw)
+        if quote and quote in prompt_pages.get(n, ""):
+            return [(n, quote)]
+    return None
+
+
 def _month(value: str | None) -> str | None:
     match = re.fullmatch(r"(\d{4})[./-](\d{1,2})(?:[./-]\d{1,2})?", (value or "").strip())
     if not match:
@@ -50,6 +104,7 @@ def _month(value: str | None) -> str | None:
 class BoundProjectRow:
     row: NativeProjectRow
     refs: tuple[SourceRef, ...]
+    period_evidence_tail_loss: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,7 +185,9 @@ class NativeDocxProjectAuthority:
 
     def review_indexes(self) -> set[int]:
         return {i for i, bound in enumerate(self.rows)
-                if bound.row.title_requires_review or bound.row.period_requires_review}
+                if (bound.row.title_requires_review
+                    or bound.row.period_requires_review
+                    or bound.period_evidence_tail_loss)}
 
     def metadata(self) -> dict:
         return {
@@ -141,7 +198,11 @@ class NativeDocxProjectAuthority:
                 {"candidate_index": i, "table_index": b.row.table_index,
                  "row_index": b.row.row_index, "period_raw": b.row.period_raw,
                  "title_requires_review": b.row.title_requires_review,
-                 "period_requires_review": b.row.period_requires_review}
+                 "period_requires_review": (
+                     b.row.period_requires_review or b.period_evidence_tail_loss
+                 ),
+                 **({"period_evidence_tail_loss": True}
+                    if b.period_evidence_tail_loss else {})}
                 for i, b in enumerate(self.rows)
             ],
         }
@@ -207,6 +268,15 @@ def bind_native_docx_project_authority(
                     if p and q and _compact(following).startswith(_compact(suffix)):
                         hits.append([(n, p), (n + 1, q)])
                         break
+        period_evidence_tail_loss = False
+        if not hits:
+            fallback = _terminal_day_digit_loss_hit(
+                row, section=section, original_pages=pages,
+                prompt_pages=prompt_pages,
+            )
+            if fallback is not None:
+                hits.append(fallback)
+                period_evidence_tail_loss = True
         if len(hits) != 1:
             return None
         refs = []
@@ -214,5 +284,5 @@ def bind_native_docx_project_authority(
             if not quote or len(quote) > min(500, max_quote_chars) or quote not in prompt_pages[n]:
                 return None
             refs.append(SourceRef(document_id=document_id, page_no=n, quote_text=quote))
-        bound.append(BoundProjectRow(row, tuple(refs)))
+        bound.append(BoundProjectRow(row, tuple(refs), period_evidence_tail_loss))
     return NativeDocxProjectAuthority(document_id, tuple(bound), pages, dict(prompt_pages))
