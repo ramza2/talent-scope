@@ -17,7 +17,7 @@ from app.modules.analysis.docx_native_relation_grounding import (
 )
 from app.modules.analysis.docx_native_row_relations import (
     RELATIONS_SYSTEM_PROMPT, RELATION_FIELDS, RowRelationProtocolError,
-    parse_relation_response, plan_relation_batches, row_id,
+    parse_relation_response, recover_relation_response, plan_relation_batches, row_id,
 )
 
 
@@ -314,3 +314,99 @@ def test_native_failure_does_not_fall_back_or_repeat_chat(monkeypatch, failure):
         run()
     assert len([c for c in llm.chat_calls if c["phase"] == "projects"]) == 1
     assert not tracker.partial
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_code_semantic_checks_each_quote_before_deduplication(reverse):
+    authority = make_authority()
+    # Both quotes are literal row evidence, but only one proves INFRA expertise.
+    values = [rel("EXP-INFRA", "정보시스템 운영 Oracle 관리"),
+              rel("EXP-INFRA", "Oracle 관리")]
+    if reverse:
+        values.reverse()
+    recovered = recover_relation_response(
+        {"rows": [answer("T6:R2", expertise=values), answer("T6:R3")]},
+        expected_ids=("T6:R2", "T6:R3"),
+    )
+    candidate = assemble_row_relations(
+        authority, recovered.classifications,
+        catalog={c.code: (c.code_type, c.is_active) for c in CODES},
+        codes=CODES, aliases={},
+        page_texts={(DOC, page): text for page, text in authority.prompt_pages.items()},
+        allowed_documents={DOC: set(authority.prompt_pages)},
+    )
+    assert authority.preserves_roots(candidate)
+    assert recovered.diagnostics == {"duplicate_relation_code": 1}
+    expertise = candidate.projects[0].expertise
+    assert [r.code for r in expertise] == ["EXP-INFRA"]
+    assert [r.quote_text for r in expertise[0].source_refs] == ["정보시스템 운영 Oracle 관리"]
+
+
+def test_recovered_batch_continues_only_planned_calls_and_reports_counts():
+    authority = make_authority()
+    batches = plan_relation_batches((b.row for b in authority.rows), max_rows=1)
+    calls = []
+    diagnostics = []
+
+    def call(payload, index):
+        calls.append(index)
+        key = json.loads(payload)["rows"][0]["id"]
+        return {"rows": [answer(key, jobs=[rel("JOB-MGT-PL", ""), rel("JOB-MGT-PL", "PL")])]
+                if index == 0 else [answer(key)]}
+
+    proposals = classify_native_batches(
+        batches, call=call, on_diagnostics=lambda i, counts: diagnostics.append((i, counts)),
+    )
+    assert calls == [0, 1]
+    assert tuple(p.row_id for p in proposals) == ("T6:R2", "T6:R3")
+    assert diagnostics == [(0, {"invalid_relation_quote": 1}), (1, {})]
+    assert len(proposals[0].relations[0]) == 1
+
+
+def test_missing_row_still_gets_native_root_and_deterministic_tech():
+    authority = make_authority()
+    recovered = recover_relation_response(
+        {"rows": [answer("T6:R2", jobs=[rel("JOB-MGT-PL", "PL")])]},
+        expected_ids=("T6:R2", "T6:R3"),
+    )
+    candidate = assemble_row_relations(
+        authority, recovered.classifications,
+        catalog={c.code: (c.code_type, c.is_active) for c in CODES},
+        codes=CODES, aliases={},
+        page_texts={(DOC, page): text for page, text in authority.prompt_pages.items()},
+        allowed_documents={DOC: set(authority.prompt_pages)},
+    )
+    assert recovered.diagnostics == {"missing_row": 1}
+    assert authority.preserves_roots(candidate)
+    assert not candidate.projects[1].jobs
+    assert [r.code for r in candidate.projects[1].skills] == ["TECH-OS-LINUX"]
+
+
+def test_service_recovers_bad_relation_without_reextracting_core(monkeypatch, caplog):
+    def chat(*, system_prompt, user_prompt, log_context, max_completion_tokens):
+        raw = chat_ok(
+            system_prompt=system_prompt, user_prompt=user_prompt,
+            log_context=log_context, max_completion_tokens=max_completion_tokens,
+        )
+        if log_context["phase"] == "projects" and log_context["chunk_index"] == 0:
+            values = raw["rows"][0]["jobs"]
+            values.extend([values[0].copy(), rel("JOB-MGT-PL", ""),
+                           rel("JOB-MGT-PL", "PL 역할 요약")])
+            raw["rows"].pop()
+        return raw
+
+    run, tracker, reached, _, llm, authority = service_fixture(monkeypatch, chat)
+    with caplog.at_level("INFO"):
+        candidate = run()
+    assert authority.preserves_roots(candidate)
+    assert candidate.profile.name == "홍길동"
+    assert [r.code for r in candidate.projects[0].jobs] == ["JOB-MGT-PL"]
+    assert not candidate.projects[3].jobs
+    assert [r.code for r in candidate.projects[4].jobs] == ["JOB-MGT-PL"]
+    assert len([c for c in llm.chat_calls if c["phase"] == "projects"]) == 2
+    assert reached["v39_docx"] == reached["kosa"] == 0
+    assert not tracker.partial  # not the V42 short-page recovery mechanism
+    assert "response_status=RECOVERED_RESPONSE" in caplog.text
+    assert "duplicate_relation_code" in caplog.text
+    assert "invalid_relation_quote" in caplog.text
+    assert "missing_row" in caplog.text
