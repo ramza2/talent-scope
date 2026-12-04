@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 
@@ -15,22 +15,54 @@ from app.ai.providers.errors import AIProviderError
 logger = logging.getLogger(__name__)
 
 
-def _json_headers(api_key: str) -> dict[str, str]:
-    """Build JSON headers with optional Bearer authentication.
+_GATEWAY_HOST = "modelops-gateway.openlink.kr"
 
-    Internal OpenAI-compatible runtimes may not require authentication.  Never
-    emit an empty ``Authorization: Bearer `` value because httpx rejects it as
-    an invalid header before the request reaches the provider.
-    """
+
+def _is_gateway_origin(url: str) -> bool:
+    """Match the configured HTTPS Gateway without ambiguous URL syntax."""
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == _GATEWAY_HOST
+            and parsed.netloc in {_GATEWAY_HOST, f"{_GATEWAY_HOST}:443"}
+            and not parsed.query
+            and not parsed.fragment
+            and not any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in url)
+        )
+    except ValueError:
+        return False
+
+
+def _json_headers(
+    api_key: str, *, base_url: str, request_url: str
+) -> dict[str, str]:
+    """Keep provider auth independent and send ModelOps secrets only to its origin."""
     headers = {"Content-Type": "application/json"}
     key = (api_key or "").strip()
-    if key and key != "change-me":
+    if key == "change-me":
+        key = ""
+    gateway_key = os.getenv("MODELOPS_API_KEY", "").strip()
+    trusted = _is_gateway_origin(base_url) and _is_gateway_origin(request_url)
+
+    if gateway_key:
+        if trusted:
+            if gateway_key == "change-me" or not all(
+                33 <= ord(c) <= 126 for c in gateway_key
+            ):
+                raise AIProviderError("Invalid ModelOps Gateway credential format")
+            if key and key != gateway_key:
+                raise AIProviderError("Conflicting AI credentials for ModelOps Gateway")
+            key = gateway_key
+        elif key == gateway_key:
+            raise AIProviderError("ModelOps Gateway credential cannot be used at this origin")
+
+    if key:
         headers["Authorization"] = f"Bearer {key}"
-    # Optional ModelOps caller identity (not an authentication token).
-    # This shared header builder also covers token-count and capabilities.
-    client_key = os.getenv("MODELOPS_CLIENT_KEY", "").strip()
-    if client_key:
-        headers["X-AI-Client"] = client_key
+    if trusted:
+        client_key = os.getenv("MODELOPS_CLIENT_KEY", "").strip()
+        if client_key:
+            headers["X-AI-Client"] = client_key
     return headers
 
 
@@ -94,13 +126,13 @@ def post_chat_completions(
 ) -> dict[str, Any]:
     """POST chat completions. Never logs API keys or full prompt/response bodies."""
     url = normalize_chat_completions_url(base_url)
-    headers = _json_headers(api_key)
+    headers = _json_headers(api_key, base_url=base_url, request_url=url)
     ctx = dict(log_context or {})
     started = time.perf_counter()
     try:
-        with httpx.Client(timeout=timeout_seconds) as client:
+        with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as client:
             response = client.post(url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning(
             "ai_request timeout model=%s elapsed_ms=%s context=%s",
@@ -108,8 +140,8 @@ def post_chat_completions(
             elapsed_ms,
             ctx,
         )
-        raise AIProviderError("AI provider request timed out") from exc
-    except httpx.HTTPError as exc:
+        raise AIProviderError("AI provider request timed out") from None
+    except httpx.HTTPError:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning(
             "ai_request http_error model=%s elapsed_ms=%s context=%s",
@@ -117,7 +149,7 @@ def post_chat_completions(
             elapsed_ms,
             ctx,
         )
-        raise AIProviderError("AI provider request failed") from exc
+        raise AIProviderError("AI provider request failed") from None
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     status = response.status_code
@@ -128,14 +160,14 @@ def post_chat_completions(
         elapsed_ms,
         ctx,
     )
-    if status >= 400:
+    if not 200 <= status < 300:
         # Do not include response body (may contain sensitive prompt echoes).
         raise AIProviderError(f"AI provider HTTP {status}")
 
     try:
         data = response.json()
-    except ValueError as exc:
-        raise AIProviderError("AI provider returned non-JSON response") from exc
+    except ValueError:
+        raise AIProviderError("AI provider returned non-JSON response") from None
     if not isinstance(data, dict):
         raise AIProviderError("AI provider returned unexpected JSON shape")
 
@@ -203,7 +235,7 @@ def post_embeddings(
 ) -> dict[str, Any]:
     """POST OpenAI-compatible embeddings. Never logs API keys, input text, or vectors."""
     url = normalize_embeddings_url(base_url)
-    headers = _json_headers(api_key)
+    headers = _json_headers(api_key, base_url=base_url, request_url=url)
 
     inputs = payload.get("input")
     if isinstance(inputs, list):
@@ -219,9 +251,9 @@ def post_embeddings(
     ctx = dict(log_context or {})
     started = time.perf_counter()
     try:
-        with httpx.Client(timeout=timeout_seconds) as client:
+        with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as client:
             response = client.post(url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning(
             "embedding_request timeout model=%s input_count=%s total_chars=%s "
@@ -232,8 +264,8 @@ def post_embeddings(
             elapsed_ms,
             ctx,
         )
-        raise AIProviderError("embedding provider timeout") from exc
-    except httpx.HTTPError as exc:
+        raise AIProviderError("embedding provider timeout") from None
+    except httpx.HTTPError:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning(
             "embedding_request http_error model=%s input_count=%s total_chars=%s "
@@ -244,7 +276,7 @@ def post_embeddings(
             elapsed_ms,
             ctx,
         )
-        raise AIProviderError("embedding provider request failed") from exc
+        raise AIProviderError("embedding provider request failed") from None
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     status = response.status_code
@@ -258,14 +290,14 @@ def post_embeddings(
         elapsed_ms,
         ctx,
     )
-    if status >= 400:
+    if not 200 <= status < 300:
         # Never include response body (may echo request text).
         raise AIProviderError(f"embedding provider HTTP {status}")
 
     try:
         data = response.json()
-    except ValueError as exc:
-        raise AIProviderError("embedding response invalid") from exc
+    except ValueError:
+        raise AIProviderError("embedding response invalid") from None
     if not isinstance(data, dict):
         raise AIProviderError("embedding response invalid")
     return data

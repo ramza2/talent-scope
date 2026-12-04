@@ -124,7 +124,9 @@ def count_chat_prompt_tokens(
         else settings.analysis_token_count_timeout_seconds
     )
     url = normalize_token_count_url(settings.llm_base_url)
-    headers = _json_headers(settings.llm_api_key)
+    headers = _json_headers(
+        settings.llm_api_key, base_url=settings.llm_base_url, request_url=url
+    )
     payload = build_token_count_payload(
         model=settings.llm_model,
         system_prompt=system_prompt,
@@ -139,14 +141,14 @@ def count_chat_prompt_tokens(
         "input_char_count": len(system_prompt or "") + len(user_prompt or ""),
     }
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             response = client.post(url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         logger.warning("token_count timeout context=%s", ctx)
-        raise AIProviderError("token-count request timed out") from exc
-    except httpx.HTTPError as exc:
+        raise AIProviderError("token-count request timed out") from None
+    except httpx.HTTPError:
         logger.warning("token_count http_error context=%s", ctx)
-        raise AIProviderError("token-count request failed") from exc
+        raise AIProviderError("token-count request failed") from None
 
     status_code = response.status_code
     logger.info(
@@ -155,21 +157,19 @@ def count_chat_prompt_tokens(
         settings.llm_model,
         ctx,
     )
-    if status_code >= 400:
+    if not 200 <= status_code < 300:
         raise AIProviderError(f"token-count HTTP {status_code}")
 
     try:
         data = response.json()
-    except ValueError as exc:
-        raise AIProviderError("token-count returned non-JSON") from exc
+    except ValueError:
+        raise AIProviderError("token-count returned non-JSON") from None
     if not isinstance(data, dict):
         raise AIProviderError("token-count unexpected JSON shape")
 
     status = str(data.get("status") or "").strip().upper()
     if status != "VERIFIED":
-        raise AIProviderError(
-            f"token-count not verified (status={status or 'UNKNOWN'})"
-        )
+        raise AIProviderError("token-count not verified")
 
     prompt_tokens = _positive_int(data.get("prompt_tokens"))
     if prompt_tokens is None:
