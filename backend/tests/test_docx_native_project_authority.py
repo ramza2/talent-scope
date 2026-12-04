@@ -3,6 +3,8 @@ from io import BytesIO
 from xml.sax.saxutils import escape
 import zipfile
 
+import pytest
+
 from app.ai.schemas.profile_candidate import ProfileCandidateDocument
 from app.modules.analysis.docx_native_project_authority import (
     bind_native_docx_project_authority,
@@ -129,3 +131,78 @@ def test_multiple_llm_identity_matches_do_not_transfer_relations():
     }))
     assert authority.preserves_roots(assembled)
     assert assembled.projects[1].skills == []
+
+
+# Synthetic dates, not a copy of the private resume.
+_TAIL_ROW = ("합성 장비 구축 사업", "2012.04.18~2015.11.30", "고객D", "SE", "서버 설치")
+_TAIL_FULL = _TAIL_ROW[1]
+_TAIL_SHORT = _TAIL_FULL[:-1]
+_TAIL_PAGES = {
+    **PAGES,
+    3: PAGES[3] + "\n합성 장비 구축 사업\n2012.04.\n18~2015.11.3\n고객D\nSE\n서버 설치",
+}
+
+
+def test_terminal_digit_loss_keeps_native_date_and_literal_title():
+    authority = bind(_TAIL_PAGES, rows=ROWS + [_TAIL_ROW])
+    assert authority is not None
+    assert len(authority.rows) == 4
+    assert authority.review_indexes() == {0, 1, 3}
+    bound = authority.rows[3]
+    assert bound.period_evidence_tail_loss
+    assert bound.row.period_raw == _TAIL_FULL
+    assert (bound.row.start_date, bound.row.end_date) == ("2012.04", "2015.11")
+    assert len(bound.refs) == 1
+    assert bound.refs[0].quote_text == _TAIL_ROW[0]
+    assert bound.refs[0].quote_text in _TAIL_PAGES[3]
+    assembled = authority.assemble(ProfileCandidateDocument())
+    assert authority.preserves_roots(assembled)
+    assert assembled.projects[3].end_date == "2015.11"
+    metadata = authority.metadata()
+    assert metadata["rows"][3]["period_evidence_tail_loss"] is True
+    assert metadata["rows"][3]["period_requires_review"] is True
+    assert "period_evidence_tail_loss" not in metadata["rows"][0]
+
+
+def test_exact_date_still_uses_normal_binding():
+    pages = {**_TAIL_PAGES, 3: _TAIL_PAGES[3].replace("2015.11.3", "2015.11.30")}
+    authority = bind(pages, rows=ROWS + [_TAIL_ROW])
+    assert authority is not None
+    assert not authority.rows[3].period_evidence_tail_loss
+    assert authority.review_indexes() == {0, 1}
+
+
+@pytest.mark.parametrize("replacement", [
+    "2015.11.31",  # different full day, not missing digit
+    "2015.11.32",
+    "2015.10.3",   # changed month
+    "2014.11.3",   # changed year
+    "2015.11.",    # more than one missing character
+    "2015/11/3",   # changed separator
+    "2015.11.3 1", # another digit after whitespace
+])
+def test_terminal_loss_rejects_other_date_changes(replacement):
+    pages = {**_TAIL_PAGES, 3: _TAIL_PAGES[3].replace("2015.11.3", replacement)}
+    assert bind(pages, rows=ROWS + [_TAIL_ROW]) is None
+
+
+@pytest.mark.parametrize("extra", [
+    _TAIL_ROW[0],         # ambiguous title
+    "2012.04.18",         # ambiguous start
+    "2015.11.3",          # ambiguous short end
+    _TAIL_FULL,          # complete end exists on another page
+])
+def test_terminal_loss_rejects_ambiguous_evidence(extra):
+    pages = {**_TAIL_PAGES, 2: PAGES[2] + "\n" + extra}
+    assert bind(pages, rows=ROWS + [_TAIL_ROW]) is None
+
+
+def test_terminal_loss_requires_same_page_and_prompt_scope():
+    pages = {
+        **_TAIL_PAGES,
+        3: _TAIL_PAGES[3].replace(_TAIL_ROW[0], ""),
+        4: _TAIL_ROW[0],
+    }
+    assert bind(pages, rows=ROWS + [_TAIL_ROW]) is None
+    prompt = {**_TAIL_PAGES, 3: _TAIL_PAGES[3].replace("2015.11.3", "")}
+    assert bind(_TAIL_PAGES, prompt=prompt, rows=ROWS + [_TAIL_ROW]) is None
