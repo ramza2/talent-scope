@@ -49,7 +49,8 @@ def gateway_settings():
     # credential on this historical provider implementation.
     require(not os.environ.get("MODELOPS_API_KEY", "").strip(), "GATEWAY_AUTH_CHANGED")
     require(cfg.llm_model == "qwen3-14b", "LLM_MODEL_CHANGED")
-    # settings and caller identity were checked against the trusted gateway above.
+    settings = {k: v for k, v in cfg.model_dump(mode="json").items()
+                if k.startswith(("analysis_", "llm_")) or k == "ai_request_timeout_seconds"}
     client = os.environ.get("MODELOPS_CLIENT_KEY", "")
     return settings, client
 
@@ -134,8 +135,7 @@ def source_data(*, export):
         if key == doc["storage_key"]:
             require(len(data) == doc["file_size"] and hashlib.sha256(data).hexdigest() == doc["sha256"], "ORIGINAL_HASH")
         objects[key] = base64.b64encode(data).decode("ascii")
-    settings = {k: v for k, v in cfg.model_dump(mode="json").items()
-                if k.startswith(("analysis_", "llm_")) or k == "ai_request_timeout_seconds"}
+    # settings and caller identity were checked against the trusted gateway above.
     # This JSON is redirected only to a private, server-local tmpfs file.
     # No production DB, S3, Redis, user auth, or VLM credentials are exported.
     print(json.dumps({"seed": seed, "objects": objects, "settings": settings,
