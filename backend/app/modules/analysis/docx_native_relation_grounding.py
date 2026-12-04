@@ -23,7 +23,7 @@ from app.modules.analysis.docx_native_project_authority import (
 )
 from app.modules.analysis.docx_native_row_relations import (
     RELATION_FIELDS, MAX_QUOTE_CHARS, RowClassification,
-    RowRelationProtocolError, parse_relation_response, row_id,
+    RowRelationProtocolError, recover_relation_response, row_id,
     serialize_relation_batch,
 )
 from app.modules.analysis.docx_native_project_inventory import NativeProjectRow
@@ -141,6 +141,7 @@ def assemble_row_relations(
         for field, group in zip(RELATION_FIELDS, proposal.relations, strict=True):
             cells = _cells(bound, field)
             accepted: dict[str, CodeRefCandidate] = {}
+            grounded: list[CodeRefCandidate] = []
             # Technology is deterministic: model proposals cannot bypass literal proof.
             if field == "skills":
                 for code, names in tech_literals.items():
@@ -170,8 +171,10 @@ def assemble_row_relations(
                     # PM/PL must come from the role or duty, not an unrelated title.
                     ref = _ground(authority, bound, rel.quote, cells=cells, max_quote_chars=limit)
                     if ref is not None:
-                        accepted[rel.code] = CodeRefCandidate(code=rel.code, source_refs=[ref])
-            fields[field] = list(accepted.values())
+                        # Preserve alternative quotes until each proposal passes
+                        # semantic guards independently. Never use last-write-wins.
+                        grounded.append(CodeRefCandidate(code=rel.code, source_refs=[ref]))
+            fields[field] = list(accepted.values()) if field == "skills" else grounded
         projects.append(project.model_copy(update=fields))
     result = base.model_copy(update={"projects": projects})
     # Reuse V25's semantic and literal PM/PL safeguards, including stricter
@@ -185,6 +188,19 @@ def assemble_row_relations(
         page_texts=page_texts, allowed_documents=allowed_documents,
     )
     result = drop_project_jobs_without_literal_pm_pl_evidence(result)
+    # Only individually validated relations reach deduplication. Keep the first
+    # verified quote for each code (one suffices); bad duplicates cannot erase
+    # good evidence or hitchhike on another proposal's semantic validation.
+    deduplicated = []
+    for project in result.projects:
+        updates = {}
+        for field in RELATION_FIELDS:
+            unique = {}
+            for relation in getattr(project, field):
+                unique.setdefault(relation.code, relation)
+            updates[field] = list(unique.values())
+        deduplicated.append(project.model_copy(update=updates))
+    result = result.model_copy(update={"projects": deduplicated})
     if not authority.preserves_roots(result):
         raise RowRelationProtocolError("native roots changed during classification")
     return result
@@ -193,10 +209,20 @@ def assemble_row_relations(
 def classify_native_batches(
     batches: Sequence[tuple[NativeProjectRow, ...]],
     *, call: Callable[[str, int], object],
+    on_diagnostics: Callable[[int, dict[str, int]], None] | None = None,
 ) -> tuple[RowClassification, ...]:
-    """Sequential, one call per planned batch; fail closed, no retry/fan-out."""
+    """One call per planned batch; recover only complete attributable JSON.
+
+    Provider, invalid envelope and wholly ambiguous identity failures remain
+    fatal. Recoverable response defects never trigger retry or fallback.
+    """
     proposals: list[RowClassification] = []
     for index, batch in enumerate(batches):
         raw = call(serialize_relation_batch(batch), index)
-        proposals.extend(parse_relation_response(raw, expected_ids=tuple(row_id(r) for r in batch)))
+        recovered = recover_relation_response(
+            raw, expected_ids=tuple(row_id(r) for r in batch),
+        )
+        if on_diagnostics is not None:
+            on_diagnostics(index, recovered.diagnostics)
+        proposals.extend(recovered.classifications)
     return tuple(proposals)
