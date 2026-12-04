@@ -27,10 +27,10 @@ DOC = "00000000-0000-0000-0000-000000000043"
 def make_authority(*, original=None, prompt=None):
     rows = (
         NativeProjectRow(
-            6, 2, "합성 정보시스템 운영", "2020.01~2021.01", "공공기관A",
+            6, 2, "합성 공공행정 정보시스템 운영", "2020.01~2021.01", "공공기관A",
             "회사A", "PL", "정보시스템 운영 Oracle 관리",
             "2020.01", "2021.01", False, False,
-            ("합성 정보시스템 운영", "2020.01~2021.01", "공공기관A",
+            ("합성 공공행정 정보시스템 운영", "2020.01~2021.01", "공공기관A",
              "회사A", "PL", "정보시스템 운영 Oracle 관리"),
         ),
         NativeProjectRow(
@@ -67,6 +67,7 @@ CODES = [
     code("TECH-SEC-AD", "TECH", "AD", parent="TECH-SEC"),
     code("TECH-OTHER", "TECH", "ROAD", active=False, parent="TECH"),
     code("CUSTOMER-PUBLIC", "CUSTOMER_TYPE", "공공기관"),
+    code("BIZ-GOV", "BIZ", "공공행정"),
 ]
 
 
@@ -98,6 +99,7 @@ def test_grounded_classification_keeps_roots_and_all_five_fields():
         answer("T6:R2",
                jobs=[rel("JOB-MGT-PL", "PL")],
                expertise=[rel("EXP-INFRA", "정보시스템 운영 Oracle 관리")],
+               business_domains=[rel("BIZ-GOV", "공공행정")],
                customer_types=[rel("CUSTOMER-PUBLIC", "공공기관")]),
         answer("T6:R3"),
     ]
@@ -109,6 +111,7 @@ def test_grounded_classification_keeps_roots_and_all_five_fields():
     assert [r.code for r in a.skills] == ["TECH-DB-ORACLE"]
     assert [r.code for r in b.skills] == ["TECH-OS-LINUX"]
     assert [r.code for r in a.customer_types] == ["CUSTOMER-PUBLIC"]
+    assert [r.code for r in a.business_domains] == ["BIZ-GOV"]
     for project in candidate.projects:
         for field in RELATION_FIELDS:
             for relation in getattr(project, field):
@@ -150,6 +153,14 @@ def test_inactive_snapshot_mismatch_and_ambiguous_aliases_are_rejected():
     candidate = assemble(authority, catalog=snapshot)
     assert not candidate.projects[0].skills
     assert [r.code for r in candidate.projects[1].skills] == ["TECH-OS-LINUX"]
+
+
+def test_tech_group_is_not_a_leaf_skill():
+    authority = make_authority()
+    codes = CODES + [code("TECH-GROUP", "TECH", "관리", parent="TECH")]
+    codes.append(code("TECH-CHILD", "TECH", "SyntheticChild", parent="TECH-GROUP"))
+    candidate = assemble(authority, codes=codes)
+    assert [r.code for r in candidate.projects[0].skills] == ["TECH-DB-ORACLE"]
 
 
 def test_exact_original_quote_reanchored_and_prompt_scope_required():
