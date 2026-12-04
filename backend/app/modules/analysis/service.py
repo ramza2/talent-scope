@@ -3623,7 +3623,13 @@ class AnalysisService:
                     base_log.get("analysis_run_id"),
                 )
 
+        native_relations_catalog = ""
         if native_relation_batches is not None:
+            native_relations_catalog = self._format_code_catalog(
+                [c for c in codes if catalog_map.get(c.code) == (c.code_type, True)
+                 and c.is_active],
+                aliases, code_types=("JOB", "EXP", "BIZ", "CUSTOMER_TYPE"),
+            )
             # Exact token planning may split only between complete source rows.
             # Recount immediately before each Chat via _phase_call; the plan
             # is not a lease on the gateway route.
@@ -3634,7 +3640,7 @@ class AnalysisService:
                 while pending:
                     batch = pending.pop(0)
                     user_prompt = build_relations_user_prompt(
-                        code_catalog=projects_catalog,
+                        code_catalog=native_relations_catalog,
                         document_blocks=serialize_relation_batch(batch),
                     )
                     budget = _count_prompt_budget(
@@ -3673,7 +3679,7 @@ class AnalysisService:
                     phase="projects",
                     system_prompt=RELATIONS_SYSTEM_PROMPT,
                     build_user_prompt=build_relations_user_prompt,
-                    code_catalog_text=projects_catalog,
+                    code_catalog_text=native_relations_catalog,
                     recovery_retry=False,
                     document_blocks_override=blocks,
                     count_toward_staged_budget=False,
