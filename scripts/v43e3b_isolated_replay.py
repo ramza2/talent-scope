@@ -21,9 +21,13 @@ SEED_ORDER = (
 )
 
 
+class GuardError(RuntimeError):
+    pass
+
+
 def require(ok, reason):
     if not ok:
-        raise RuntimeError(reason)
+        raise GuardError(reason)
 
 
 def digest(value):
@@ -37,7 +41,7 @@ def source_data(*, export):
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
     cfg = get_settings()
     with psycopg.connect(url, options="-c default_transaction_read_only=on -c statement_timeout=8000") as db:
-        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         require(db.execute("SHOW transaction_read_only").fetchone()[0] == "on", "SOURCE_NOT_READONLY")
         require(db.execute("SELECT version_num FROM alembic_version").fetchall() == [(REVISION,)], "SOURCE_SCHEMA")
         def rows(table, where="", args=()):
@@ -343,9 +347,9 @@ if __name__ == "__main__":
         elif mode == "run":
             sys.exit(isolated_run())
         else:
-            raise RuntimeError("INVALID_MODE")
+            raise GuardError("INVALID_MODE")
     except Exception as exc:
         # Only explicit guard codes or exception class; never traceback/data.
-        message = str(exc) if type(exc) is RuntimeError and str(exc).isupper() and str(exc).replace("_", "").isalnum() else type(exc).__name__
+        message = str(exc) if isinstance(exc, GuardError) else type(exc).__name__
         print("RUNNER_BLOCKER:", message, file=sys.stderr, flush=True)
         sys.exit(1)
