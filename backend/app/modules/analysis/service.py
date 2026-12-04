@@ -113,7 +113,7 @@ from app.modules.analysis.docx_native_project_authority import (
 )
 from app.modules.analysis.docx_native_row_relations import (
     MAX_BATCHES, RELATIONS_SYSTEM_PROMPT, RowRelationProtocolError,
-    build_relations_user_prompt, plan_relation_batches,
+    build_relations_user_prompt, plan_relation_batches, serialize_relation_batch,
 )
 from app.modules.analysis.docx_native_relation_grounding import (
     assemble_row_relations, classify_native_batches,
@@ -3622,6 +3622,48 @@ class AnalysisService:
                     "analysis native row relations planning fallback run_id=%s",
                     base_log.get("analysis_run_id"),
                 )
+
+        if native_relation_batches is not None:
+            # Exact token planning may split only between complete source rows.
+            # Recount immediately before each Chat via _phase_call; the plan
+            # is not a lease on the gateway route.
+            planned = []
+            pending = list(native_relation_batches)
+            max_batches = min(MAX_BATCHES, int(self.settings.analysis_project_split_max_calls))
+            try:
+                while pending:
+                    batch = pending.pop(0)
+                    user_prompt = build_relations_user_prompt(
+                        code_catalog=projects_catalog,
+                        document_blocks=serialize_relation_batch(batch),
+                    )
+                    budget = _count_prompt_budget(
+                        phase="projects",
+                        system_prompt=RELATIONS_SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                        output_reserve_ratio=self.settings.analysis_project_output_ratio,
+                        force_recount=True,
+                    )
+                    if budget.fits:
+                        planned.append(batch)
+                    elif len(batch) > 1:
+                        middle = len(batch) // 2
+                        pending[0:0] = [batch[:middle], batch[middle:]]
+                    else:
+                        raise RowRelationProtocolError("single native row exceeds token budget")
+                    if len(planned) + len(pending) > max_batches:
+                        raise RowRelationProtocolError("native token plan exceeds call cap")
+                native_relation_batches = tuple(planned)
+            except RowRelationProtocolError:
+                # No native classification Chat has happened yet.
+                native_relation_batches = None
+                logger.info(
+                    "analysis native row relations token-plan fallback run_id=%s",
+                    base_log.get("analysis_run_id"),
+                )
+            except AIProviderError as exc:
+                # Provider/token-count outage is not a reason to fan out.
+                raise InsufficientCandidateError() from exc
 
         if native_relation_batches is not None and native_docx_authority is not None:
             def _classify_batch(blocks: str, index: int) -> dict[str, Any]:
