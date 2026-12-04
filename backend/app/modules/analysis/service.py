@@ -111,6 +111,13 @@ from app.modules.analysis.docx_native_project_authority import (
     NativeDocxProjectAuthority,
     bind_native_docx_project_authority,
 )
+from app.modules.analysis.docx_native_row_relations import (
+    MAX_BATCHES, RELATIONS_SYSTEM_PROMPT, RowRelationProtocolError,
+    build_relations_user_prompt, plan_relation_batches,
+)
+from app.modules.analysis.docx_native_relation_grounding import (
+    assemble_row_relations, classify_native_batches,
+)
 from app.modules.analysis.execution_guard import AnalysisAttemptSuperseded, lock_current_attempt
 from app.modules.analysis.token_budget import (
     PromptChatBudget,
@@ -3597,16 +3604,80 @@ class AnalysisService:
                 root_budget=root_budget, reason="root_over_budget"
             )
 
-        projects_doc = _run_projects_adaptive()
-        if native_docx_authority is not None:
-            raw_project_count = len(projects_doc.projects)
-            projects_doc = native_docx_authority.assemble(projects_doc)
+        # V43: only V25 with fully bound V42 native DOCX authority can opt in.
+        # Plan before making any classification chat calls. Structural limits
+        # may retain the V42 path; once selected, failures never re-run PROJECT.
+        native_relation_batches = None
+        if (
+            native_docx_authority is not None
+            and getattr(self.settings, "analysis_docx_native_relations_enabled", False)
+        ):
+            try:
+                native_relation_batches = plan_relation_batches(
+                    (b.row for b in native_docx_authority.rows),
+                    max_batches=min(MAX_BATCHES, int(self.settings.analysis_project_split_max_calls)),
+                )
+            except RowRelationProtocolError:
+                logger.info(
+                    "analysis native row relations planning fallback run_id=%s",
+                    base_log.get("analysis_run_id"),
+                )
+
+        if native_relation_batches is not None and native_docx_authority is not None:
+            def _classify_batch(blocks: str, index: int) -> dict[str, Any]:
+                # Reuse PROJECT pre-chat exact token budget and existing call cap.
+                # No residual retry or fallback to full-document extraction.
+                return _phase_call(
+                    phase="projects",
+                    system_prompt=RELATIONS_SYSTEM_PROMPT,
+                    build_user_prompt=build_relations_user_prompt,
+                    code_catalog_text=projects_catalog,
+                    recovery_retry=False,
+                    document_blocks_override=blocks,
+                    count_toward_staged_budget=False,
+                    count_toward_project_split=True,
+                    chunk_index=index,
+                )
+
+            try:
+                classifications = classify_native_batches(
+                    native_relation_batches, call=_classify_batch,
+                )
+                projects_doc = assemble_row_relations(
+                    native_docx_authority, classifications,
+                    catalog=catalog_map, codes=codes, aliases=aliases,
+                    page_texts=page_texts, allowed_documents=allowed_documents,
+                    max_quote_chars=int(self.settings.analysis_max_quote_chars),
+                )
+            except (RowRelationProtocolError, AIProviderError, ProjectPromptOverBudgetError) as exc:
+                logger.warning(
+                    "analysis native row relations failed run_id=%s error_type=%s calls=%s",
+                    base_log.get("analysis_run_id"), type(exc).__name__, project_split_calls,
+                )
+                raise InsufficientCandidateError() from exc
             logger.info(
-                "analysis docx native inventory assembly run_id=%s llm_projects=%s "
-                "native_projects=%s review_rows=%s",
-                base_log.get("analysis_run_id"), raw_project_count,
-                len(projects_doc.projects), len(native_docx_authority.review_indexes()),
+                "analysis native row relations run_id=%s mode=V43_ROW_RELATIONS "
+                "batches=%s project_calls=%s rows=%s jobs=%s skills=%s expertise=%s "
+                "business_domains=%s customer_types=%s",
+                base_log.get("analysis_run_id"), len(native_relation_batches),
+                project_split_calls, len(projects_doc.projects),
+                sum(len(p.jobs) for p in projects_doc.projects),
+                sum(len(p.skills) for p in projects_doc.projects),
+                sum(len(p.expertise) for p in projects_doc.projects),
+                sum(len(p.business_domains) for p in projects_doc.projects),
+                sum(len(p.customer_types) for p in projects_doc.projects),
             )
+        else:
+            projects_doc = _run_projects_adaptive()
+            if native_docx_authority is not None:
+                raw_project_count = len(projects_doc.projects)
+                projects_doc = native_docx_authority.assemble(projects_doc)
+                logger.info(
+                    "analysis docx native inventory assembly run_id=%s llm_projects=%s "
+                    "native_projects=%s review_rows=%s",
+                    base_log.get("analysis_run_id"), raw_project_count,
+                    len(projects_doc.projects), len(native_docx_authority.review_indexes()),
+                )
         document_extension_by_id = {
             str(doc.id): str(doc.extension or "").lower().lstrip(".")
             for doc in documents
