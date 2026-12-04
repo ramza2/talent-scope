@@ -257,6 +257,12 @@ def isolated_run():
         require(vlm.attempts == 0 and not llm.calls and not bundle.vlm_transcriptions, "PREFLIGHT_AI_ATTEMPT")
         require(authority is not None and len(authority.rows) == 8 and authority.review_indexes() == {0, 1, 7}, "NATIVE_AUTHORITY_PREFLIGHT")
         print("NATIVE_PREFLIGHT: rows=8 review=3 VLM=0", flush=True)
+        mode = os.environ.get("REPLAY_MODE")
+        require(mode in ("--prepare", "--run"), "INVALID_REPLAY_MODE")
+        if mode == "--prepare":
+            print("PREPARE_ONLY: no analysis run created, no AI calls", flush=True)
+            return 0
+
 
         def profile_fingerprint():
             from sqlalchemy import text
