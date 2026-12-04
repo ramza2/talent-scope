@@ -34,12 +34,34 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def gateway_settings():
+    from urllib.parse import urlsplit
+    from app.core.config import get_settings
+
+    cfg = get_settings()
+    url = urlsplit(cfg.llm_base_url)
+    require(url.scheme == "https" and url.netloc in (
+        "modelops-gateway.openlink.kr", "modelops-gateway.openlink.kr:443"
+    ) and not url.query and not url.fragment
+        and not any(ord(c) <= 32 or ord(c) == 127 or c == chr(92) for c in cfg.llm_base_url),
+        "GATEWAY_ORIGIN_CHANGED")
+    # The candidate predates PR #164. Do not export/use the new gateway-only
+    # credential on this historical provider implementation.
+    require(not os.environ.get("MODELOPS_API_KEY", "").strip(), "GATEWAY_AUTH_CHANGED")
+    require(cfg.llm_model == "qwen3-14b", "LLM_MODEL_CHANGED")
+    # settings and caller identity were checked against the trusted gateway above.
+    client = os.environ.get("MODELOPS_CLIENT_KEY", "")
+    return settings, client
+
+
 def source_data(*, export):
     import psycopg
     from app.core.config import get_settings
 
     url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
     cfg = get_settings()
+    if export:
+        settings, client = gateway_settings()
     with psycopg.connect(url, options="-c default_transaction_read_only=on -c statement_timeout=8000") as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         require(db.execute("SHOW transaction_read_only").fetchone()[0] == "on", "SOURCE_NOT_READONLY")
@@ -117,7 +139,8 @@ def source_data(*, export):
     # This JSON is redirected only to a private, server-local tmpfs file.
     # No production DB, S3, Redis, user auth, or VLM credentials are exported.
     print(json.dumps({"seed": seed, "objects": objects, "settings": settings,
-                      "person_id": person, "version": version, "fingerprint": fingerprint}, ensure_ascii=False))
+                      "person_id": person, "version": version, "fingerprint": fingerprint,
+                      "modelops_client_key": client}, ensure_ascii=False))
 
 
 def isolated_run():
@@ -166,6 +189,13 @@ def isolated_run():
                 analysis_docx_native_relations_enabled=True)
     cfg = Settings(_env_file=None, **opts)
     require(cfg.llm_model == "qwen3-14b", "MODEL_PIN")
+    from urllib.parse import urlsplit as split_gateway
+    endpoint = split_gateway(cfg.llm_base_url)
+    require(endpoint.scheme == "https" and endpoint.netloc in (
+        "modelops-gateway.openlink.kr", "modelops-gateway.openlink.kr:443"
+    ) and not endpoint.query and not endpoint.fragment, "ISOLATED_GATEWAY_ORIGIN")
+    require(not os.environ.get("MODELOPS_API_KEY", "").strip(), "ISOLATED_GATEWAY_AUTH")
+    os.environ["MODELOPS_CLIENT_KEY"] = payload["modelops_client_key"]
     storage = MemoryObjectStorage()
     for key, value in payload["objects"].items():
         storage.put_bytes(key, base64.b64decode(value, validate=True))
@@ -350,6 +380,8 @@ if __name__ == "__main__":
             source_data(export=True)
         elif mode == "fingerprint":
             source_data(export=False)
+        elif mode == "config-fingerprint":
+            print(digest(gateway_settings()))
         elif mode == "run":
             sys.exit(isolated_run())
         else:
