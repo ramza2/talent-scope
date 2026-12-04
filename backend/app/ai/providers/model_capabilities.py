@@ -113,22 +113,24 @@ def fetch_model_capabilities(
         else settings.analysis_capability_timeout_seconds
     )
     url = normalize_capabilities_url(settings.llm_base_url, settings.llm_model)
-    headers = _json_headers(settings.llm_api_key)
+    headers = _json_headers(
+        settings.llm_api_key, base_url=settings.llm_base_url, request_url=url
+    )
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             response = client.get(url, headers=headers)
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         logger.warning(
             "model_capabilities timeout model=%s", settings.llm_model
         )
-        raise AIProviderError("model capabilities request timed out") from exc
-    except httpx.HTTPError as exc:
+        raise AIProviderError("model capabilities request timed out") from None
+    except httpx.HTTPError:
         logger.warning(
             "model_capabilities http_error model=%s", settings.llm_model
         )
-        raise AIProviderError("model capabilities request failed") from exc
+        raise AIProviderError("model capabilities request failed") from None
 
-    if response.status_code >= 400:
+    if not 200 <= response.status_code < 300:
         logger.warning(
             "model_capabilities http_status=%s model=%s",
             response.status_code,
@@ -140,21 +142,18 @@ def fetch_model_capabilities(
 
     try:
         data = response.json()
-    except ValueError as exc:
-        raise AIProviderError("model capabilities returned non-JSON") from exc
+    except ValueError:
+        raise AIProviderError("model capabilities returned non-JSON") from None
     if not isinstance(data, dict):
         raise AIProviderError("model capabilities unexpected JSON shape")
 
     status = str(data.get("status") or "").strip().upper()
     if status != "VERIFIED":
         logger.warning(
-            "model_capabilities not verified model=%s status=%s",
+            "model_capabilities not verified model=%s",
             settings.llm_model,
-            status or "UNKNOWN",
         )
-        raise AIProviderError(
-            f"model capabilities not verified (status={status or 'UNKNOWN'})"
-        )
+        raise AIProviderError("model capabilities not verified")
 
     context_window = _positive_int(data.get("context_window"))
     if context_window is None:

@@ -45,8 +45,8 @@ def gateway_settings():
     ) and not url.query and not url.fragment
         and not any(ord(c) <= 32 or ord(c) == 127 or c == chr(92) for c in cfg.llm_base_url),
         "GATEWAY_ORIGIN_CHANGED")
-    # The candidate predates PR #164. Do not export/use the new gateway-only
-    # credential on this historical provider implementation.
+    # PR #164 is now part of the candidate. Key activation is a separate
+    # ModelOps-controlled change; do not export or apply it in this replay.
     require(not os.environ.get("MODELOPS_API_KEY", "").strip(), "GATEWAY_AUTH_CHANGED")
     require(cfg.llm_model == "qwen3-14b", "LLM_MODEL_CHANGED")
     settings = {k: v for k, v in cfg.model_dump(mode="json").items()
@@ -143,6 +143,16 @@ def source_data(*, export):
                       "modelops_client_key": client}, ensure_ascii=False))
 
 
+def readiness():
+    import psycopg
+    gateway_settings()
+    url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+    with psycopg.connect(url, options="-c default_transaction_read_only=on -c statement_timeout=8000") as db:
+        require(db.execute("SHOW transaction_read_only").fetchone()[0] == "on", "SOURCE_NOT_READONLY")
+        require(db.execute("SELECT count(*) FROM analysis_run WHERE status IN ('DEFERRED','QUEUED','PROCESSING')").fetchone()[0] == 0, "ACTIVE_ANALYSIS")
+    print("ACTIVE_ANALYSIS_GUARD: PASS")
+
+
 def isolated_run():
     import psycopg
     from psycopg import sql
@@ -189,11 +199,8 @@ def isolated_run():
                 analysis_docx_native_relations_enabled=True)
     cfg = Settings(_env_file=None, **opts)
     require(cfg.llm_model == "qwen3-14b", "MODEL_PIN")
-    from urllib.parse import urlsplit as split_gateway
-    endpoint = split_gateway(cfg.llm_base_url)
-    require(endpoint.scheme == "https" and endpoint.netloc in (
-        "modelops-gateway.openlink.kr", "modelops-gateway.openlink.kr:443"
-    ) and not endpoint.query and not endpoint.fragment, "ISOLATED_GATEWAY_ORIGIN")
+    from app.ai.providers.openai_compat import _is_gateway_origin
+    require(_is_gateway_origin(cfg.llm_base_url), "ISOLATED_GATEWAY_ORIGIN")
     require(not os.environ.get("MODELOPS_API_KEY", "").strip(), "ISOLATED_GATEWAY_AUTH")
     os.environ["MODELOPS_CLIENT_KEY"] = payload["modelops_client_key"]
     storage = MemoryObjectStorage()
@@ -275,7 +282,8 @@ def isolated_run():
             id=UUID(DOC), original_filename=doc["original_filename"],
             extension=doc["extension"], mime_type=doc["mime_type"],
             storage_key=doc["storage_key"], preview_storage_key=doc["preview_storage_key"],
-            document_type_code=group["document_type_code"], document_type_name=None,
+            document_type_code=group["document_type_code"],
+            document_type_name=next(c["name"] for c in seed["code_master"] if c["code"] == group["document_type_code"]),
             version_no=doc["version_no"], person_id=pid,
             pages=[PageSnapshot(page_no=p["page_no"], extracted_text=p["extracted_text"],
                                 layout_json=p["layout_json"], extraction_method=p["extraction_method"])
@@ -358,11 +366,11 @@ def isolated_run():
         from sqlalchemy import text
         audit = db.execute(text("SELECT action_type FROM audit_log WHERE target_id=:id ORDER BY created_at"), {"id": run_id}).scalars().all()
         structure = (root_pass and route["entered"] and native.get("row_count") == 8
-                     and native.get("review_row_count") == 3 and expected <= reviews
+                     and native.get("review_row_count") == 3 and expected == reviews
                      and total == grounded and "ANALYSIS_CREATE" in audit and "ANALYSIS_REVIEWING" in audit)
         print("QUALITY:", json.dumps({"native_rows": native.get("row_count"),
             "project_count": len(candidate.projects), "preserves_roots": root_pass,
-            "expected_review_paths_present": expected <= reviews, "grounded_relations": grounded,
+            "expected_review_paths_match": expected == reviews, "grounded_relations": grounded,
             "total_relations": total, "fields": fields, "audit": audit,
             "structural_quality": "PASS" if structure else "FAIL",
             "semantic_quality": "REQUIRES_REVIEW"}), flush=True)
@@ -382,6 +390,8 @@ if __name__ == "__main__":
             source_data(export=False)
         elif mode == "config-fingerprint":
             print(digest(gateway_settings()))
+        elif mode == "readiness":
+            readiness()
         elif mode == "run":
             sys.exit(isolated_run())
         else:

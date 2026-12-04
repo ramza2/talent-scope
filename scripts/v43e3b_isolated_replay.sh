@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 umask 077
 REPO=/home/openlink/talent-scope
-BASE=fb7ebbbadab69b27191e7573fac0f294962d5764
-TARGET=c9773b216f25baf431c0b2e935e91046fe58bf9f
+BASE=d12cce2957c4af9e757101768bc6b4c86ee20972
+TARGET=914127b883e06ec302a29ff2efe544f1cf17d4c2
 TOOL="$1"
 MODE="${2:---prepare}"
 case "$MODE" in --prepare|--run) ;; *) exit 2;; esac
@@ -35,7 +35,7 @@ API="$("${DC[@]}" ps -q api)"
 WORKER="$("${DC[@]}" ps -q worker)"
 PROD_PG="$("${DC[@]}" ps -q postgres)"
 PROD_REDIS="$("${DC[@]}" ps -q redis)"
-BE=sha256:36a004d85064a14f5527381a430d9064e194bf12f09e9c8373699b2f14181e87
+BE=sha256:f2506741f3e71eb95c3e4f301d41ab8fb3112dbeff3e6481e9b53938fbbd89d8
 PG=sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
 REDIS=sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
 test "$(docker inspect --format '{{.Image}}' "$API")" = "$BE"
@@ -116,13 +116,13 @@ cleanup() {
     echo "SAFETY: $([ "$safe" -eq 0 ] && [ "$clean" -eq 0 ] && echo PASS || echo FAIL_OR_UNVERIFIED)"
     if [ "$rc" -eq 0 ] && [ "$clean" -eq 0 ] && [ "$safe" -eq 0 ]; then
         if [ "$MODE" = --run ]; then
-            echo "TALENTSCOPE_V43E3B_STRUCTURAL_REPLAY_PASS"
+            echo "TALENTSCOPE_V43E3R_STRUCTURAL_REPLAY_PASS"
         else
-            echo "TALENTSCOPE_V43E3B_PREPARE_PASS"
+            echo "TALENTSCOPE_V43E3R_PREPARE_PASS"
         fi
         exit 0
     fi
-    echo "V43E3B_STOPPED: stage=$STAGE exit=$rc"
+    echo "V43E3R_STOPPED: stage=$STAGE exit=$rc"
     exit 1
 }
 trap cleanup EXIT
@@ -130,12 +130,35 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 check_idle() {
-    local q
+    local q count gpu
     for q in document analysis index; do
-        test "$(docker exec "$PROD_REDIS" redis-cli LLEN "$q")" = 0
+        if ! count="$(docker exec "$PROD_REDIS" redis-cli LLEN "$q")"; then
+            echo "RUNNER_BLOCKER: REDIS_QUEUE_UNVERIFIED"
+            return 1
+        fi
+        if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+            echo "RUNNER_BLOCKER: REDIS_QUEUE_UNVERIFIED"
+            return 1
+        fi
+        printf 'QUEUE_%s: %s\n' "$q" "$count"
+        if [ "$count" != 0 ]; then
+            echo "RUNNER_BLOCKER: REDIS_QUEUE_BUSY"
+            return 1
+        fi
     done
-    nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits |
-        awk 'NF {n++; if ($1 != 0) bad=1} END {exit !(n==2 && !bad)}'
+    if [ "$MODE" = --prepare ]; then
+        echo "GPU_GUARD: N/A (no AI calls)"
+        return 0
+    fi
+    if ! gpu="$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits)"; then
+        echo "RUNNER_BLOCKER: GPU_STATUS_UNVERIFIED"
+        return 1
+    fi
+    if ! printf '%s\n' "$gpu" | awk 'NF {n++; if ($1 !~ /^[0-9]+$/ || $1 != 0) bad=1} END {exit !(n==2 && !bad)}'; then
+        echo "RUNNER_BLOCKER: GPU_BUSY_OR_UNVERIFIED"
+        return 1
+    fi
+    echo "GPU_GUARD: PASS"
 }
 
 echo "===== 1. pinned source and read-only export ====="
@@ -148,7 +171,16 @@ ast.parse(pathlib.Path(sys.argv[1]).read_text())
 CHECK
 git worktree add --detach "$WT" "$TARGET" >/dev/null
 test "$(git -C "$WT" rev-parse HEAD)" = "$TARGET"
+# Establish the target fingerprint before any workload guard can stop the run.
+STAGE=fingerprint
+if ! FINGERPRINT="$(docker exec -i "$API" python - fingerprint < "$PY" 2>"$TMP/fingerprint.err")"; then
+    safe_error "$TMP/fingerprint.err"
+    exit 1
+fi
+[[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+STAGE=idle_guard
 check_idle
+STAGE=export
 # Match the live worker's settings/caller identity, not API defaults.
 if ! CONFIG_FP="$(docker exec -i "$WORKER" python - config-fingerprint < "$PY" 2>"$TMP/config.err")"; then
     safe_error "$TMP/config.err"
@@ -159,7 +191,7 @@ if ! docker exec -i "$WORKER" python - export < "$PY" > "$TMP/input.json" 2>"$TM
     safe_error "$TMP/export.err"
     exit 1
 fi
-FINGERPRINT="$(python3 - "$TMP/input.json" <<'READ'
+EXPORTED_FP="$(python3 - "$TMP/input.json" <<'READ'
 import json, sys, re
 data = json.load(open(sys.argv[1]))
 value = data["fingerprint"]
@@ -167,8 +199,9 @@ assert re.fullmatch(r"[a-f0-9]{64}", value)
 print(value)
 READ
 )"
-test -n "$FINGERPRINT"
+test "$EXPORTED_FP" = "$FINGERPRINT"
 echo "SOURCE_EXPORT: PASS (target only, no user credentials)"
+STAGE=schema_export
 # Use the actual production schema only, never a full data dump.
 docker exec "$PROD_PG" sh -c '
     export PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=15000"
@@ -212,6 +245,7 @@ STAGE=runner
 cat > "$TMP/runner.env" <<ENV
 APP_ENV=test
 APP_SECRET_KEY=isolated
+MODELOPS_API_KEY=
 DATABASE_URL=postgresql+psycopg://tsiso:$PASSWORD@$PG_NAME:5432/tsiso_v43e3
 REDIS_URL=redis://$REDIS_NAME:6379/0
 S3_ENDPOINT=http://127.0.0.1:9
@@ -235,13 +269,19 @@ RUN_ID="$(docker create --pull never --name "$PREFIX-run" \
 # Ensure the created runner has only the unique network and no published ports.
 test "$(docker inspect --format '{{range $n,$v := .NetworkSettings.Networks}}{{$n}}{{end}}' "$RUN_ID")" = "$NET_NAME"
 test "$(docker inspect --format '{{len .HostConfig.PortBindings}}' "$RUN_ID")" = 0
-check_idle
+STAGE=before_run_guard
 test "$(docker exec -i "$API" python - fingerprint < "$PY" 2>"$TMP/fingerprint-before.err")" = "$FINGERPRINT"
 if ! CURRENT_CONFIG_FP="$(docker exec -i "$WORKER" python - config-fingerprint < "$PY" 2>"$TMP/config-before.err")"; then
     safe_error "$TMP/config-before.err"
     exit 1
 fi
 test "$CURRENT_CONFIG_FP" = "$CONFIG_FP"
+if ! docker exec -i "$WORKER" python - readiness < "$PY" 2>"$TMP/readiness.err"; then
+    safe_error "$TMP/readiness.err"
+    exit 1
+fi
+check_idle
+STAGE=isolated_replay
 # --prepare performs all local DB and source checks, then exits before LLM.
 # --run executes exactly one analysis after the same checks, with no retry.
 docker start -a "$RUN_ID"
