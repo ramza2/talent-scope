@@ -32,12 +32,14 @@ snapshot() {
     done
 }
 API="$("${DC[@]}" ps -q api)"
+WORKER="$("${DC[@]}" ps -q worker)"
 PROD_PG="$("${DC[@]}" ps -q postgres)"
 PROD_REDIS="$("${DC[@]}" ps -q redis)"
 BE=sha256:36a004d85064a14f5527381a430d9064e194bf12f09e9c8373699b2f14181e87
 PG=sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
 REDIS=sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
 test "$(docker inspect --format '{{.Image}}' "$API")" = "$BE"
+test "$(docker inspect --format '{{.Image}}' "$WORKER")" = "$BE"
 test "$(docker inspect --format '{{.Image}}' "$PROD_PG")" = "$PG"
 test "$(docker inspect --format '{{.Image}}' "$PROD_REDIS")" = "$REDIS"
 for id in "$BE" "$PG" "$REDIS"; do docker image inspect "$id" >/dev/null; done
@@ -147,7 +149,13 @@ CHECK
 git worktree add --detach "$WT" "$TARGET" >/dev/null
 test "$(git -C "$WT" rev-parse HEAD)" = "$TARGET"
 check_idle
-if ! docker exec -i "$API" python - export < "$PY" > "$TMP/input.json" 2>"$TMP/export.err"; then
+# Match the live worker's settings/caller identity, not API defaults.
+if ! CONFIG_FP="$(docker exec -i "$WORKER" python - config-fingerprint < "$PY" 2>"$TMP/config.err")"; then
+    safe_error "$TMP/config.err"
+    exit 1
+fi
+[[ "$CONFIG_FP" =~ ^[0-9a-f]{64}$ ]]
+if ! docker exec -i "$WORKER" python - export < "$PY" > "$TMP/input.json" 2>"$TMP/export.err"; then
     safe_error "$TMP/export.err"
     exit 1
 fi
@@ -229,6 +237,11 @@ test "$(docker inspect --format '{{range $n,$v := .NetworkSettings.Networks}}{{$
 test "$(docker inspect --format '{{len .HostConfig.PortBindings}}' "$RUN_ID")" = 0
 check_idle
 test "$(docker exec -i "$API" python - fingerprint < "$PY" 2>"$TMP/fingerprint-before.err")" = "$FINGERPRINT"
+if ! CURRENT_CONFIG_FP="$(docker exec -i "$WORKER" python - config-fingerprint < "$PY" 2>"$TMP/config-before.err")"; then
+    safe_error "$TMP/config-before.err"
+    exit 1
+fi
+test "$CURRENT_CONFIG_FP" = "$CONFIG_FP"
 # --prepare performs all local DB and source checks, then exits before LLM.
 # --run executes exactly one analysis after the same checks, with no retry.
 docker start -a "$RUN_ID"
