@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
+  Alert,
   Button,
   Card,
   DatePicker,
@@ -7,7 +8,9 @@ import {
   Input,
   InputNumber,
   Modal,
+  Pagination,
   Select,
+  Spin,
   Space,
   Table,
   Tag,
@@ -35,6 +38,15 @@ import {
 } from '@/api/projects'
 import { formatPeriod, fromIsoDate, toIsoDate } from '@/pages/people/dateUtils'
 import { TargetEvidenceButton } from '@/pages/people/TargetEvidenceButton'
+import {
+  createProjectListState,
+  changeProjectFilters,
+  changeProjectPage,
+  reconcileProjectPage,
+  hasProjectFilters,
+  resetProjectFilters,
+  type ProjectFilterPatch,
+} from '@/pages/people/projectListState'
 
 type CodeOption = { value: string; label: string }
 
@@ -62,6 +74,7 @@ type Props = {
 
 export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
   const queryClient = useQueryClient()
+  const [projectFilters, setProjectFilters] = useState(createProjectListState)
   const [empOpen, setEmpOpen] = useState(false)
   const [editingEmp, setEditingEmp] = useState<EmploymentItem | null>(null)
   const [projOpen, setProjOpen] = useState(false)
@@ -74,86 +87,112 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
     queryFn: () => listEmploymentHistory(personId),
   })
   const projectsQuery = useQuery({
-    queryKey: ['people', personId, 'projects'],
-    queryFn: () => listPersonProjects(personId),
+    queryKey: ['people', personId, 'projects', projectFilters],
+    queryFn: () => listPersonProjects(personId, projectFilters),
   })
 
-  const codeEnabled = projOpen
+  const projectMeta = projectsQuery.data?.meta
+  const projectRows = projectsQuery.data?.data ?? []
+
+  // Reconcile a completed current-page response before committing the render.
+  // Guarded same-component state adjustment converges: the page only decreases,
+  // and reconcileProjectPage returns the same object for an in-range page.
+  const reconciledFilters =
+    projectsQuery.isSuccess && !projectsQuery.isFetching && projectMeta
+      ? reconcileProjectPage(projectFilters, projectMeta.total)
+      : projectFilters
+  if (reconciledFilters !== projectFilters) {
+    setProjectFilters(reconciledFilters)
+  }
+
+  const applyProjectFilters = (patch: ProjectFilterPatch) => {
+    setProjectFilters((current) => changeProjectFilters(current, patch))
+  }
+
+  // All catalog entries are useful for historical project filters. Editing
+  // continues to offer only active codes plus already linked inactive codes.
   const jobCodesQuery = useQuery({
-    queryKey: ['codes', 'JOB', 'project'],
-    queryFn: () => listCodes({ type: 'JOB', active: true }),
-    enabled: codeEnabled,
+    queryKey: ['codes', 'JOB', 'project-catalog'],
+    queryFn: () => listCodes({ type: 'JOB' }),
   })
   const techCodesQuery = useQuery({
-    queryKey: ['codes', 'TECH', 'project'],
-    queryFn: () => listCodes({ type: 'TECH', active: true }),
-    enabled: codeEnabled,
+    queryKey: ['codes', 'TECH', 'project-catalog'],
+    queryFn: () => listCodes({ type: 'TECH' }),
   })
   const expCodesQuery = useQuery({
-    queryKey: ['codes', 'EXP', 'project'],
-    queryFn: () => listCodes({ type: 'EXP', active: true }),
-    enabled: codeEnabled,
+    queryKey: ['codes', 'EXP', 'project-catalog'],
+    queryFn: () => listCodes({ type: 'EXP' }),
   })
   const bizCodesQuery = useQuery({
-    queryKey: ['codes', 'BIZ', 'project'],
-    queryFn: () => listCodes({ type: 'BIZ', active: true }),
-    enabled: codeEnabled,
+    queryKey: ['codes', 'BIZ', 'project-catalog'],
+    queryFn: () => listCodes({ type: 'BIZ' }),
   })
   const customerCodesQuery = useQuery({
-    queryKey: ['codes', 'CUSTOMER_TYPE', 'project'],
-    queryFn: () => listCodes({ type: 'CUSTOMER_TYPE', active: true }),
-    enabled: codeEnabled,
+    queryKey: ['codes', 'CUSTOMER_TYPE', 'project-catalog'],
+    queryFn: () => listCodes({ type: 'CUSTOMER_TYPE' }),
   })
 
-  const linkedJobs = editingProj?.jobs ?? []
-  const linkedSkills = editingProj?.skills ?? []
-  const linkedExp = editingProj?.expertise ?? []
-  const linkedBiz = editingProj?.business_domains ?? []
-  const linkedCust = editingProj?.customer_types ?? []
+  const linkedJobs = editingProj?.jobs
+  const linkedSkills = editingProj?.skills
+  const linkedExp = editingProj?.expertise
+  const linkedBiz = editingProj?.business_domains
+  const linkedCust = editingProj?.customer_types
 
   const jobOptions = useMemo(
     () =>
       mergeCodeOptions(
-        (jobCodesQuery.data?.data ?? []).map((c) => ({ value: c.code, label: c.name })),
-        linkedJobs,
+        (jobCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
+        linkedJobs ?? [],
       ),
     [jobCodesQuery.data, linkedJobs],
   )
   const techOptions = useMemo(
     () =>
       mergeCodeOptions(
-        (techCodesQuery.data?.data ?? []).map((c) => ({ value: c.code, label: c.name })),
-        linkedSkills,
+        (techCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
+        linkedSkills ?? [],
       ),
     [techCodesQuery.data, linkedSkills],
   )
   const expOptions = useMemo(
     () =>
       mergeCodeOptions(
-        (expCodesQuery.data?.data ?? []).map((c) => ({ value: c.code, label: c.name })),
-        linkedExp,
+        (expCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
+        linkedExp ?? [],
       ),
     [expCodesQuery.data, linkedExp],
   )
   const bizOptions = useMemo(
     () =>
       mergeCodeOptions(
-        (bizCodesQuery.data?.data ?? []).map((c) => ({ value: c.code, label: c.name })),
-        linkedBiz,
+        (bizCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
+        linkedBiz ?? [],
       ),
     [bizCodesQuery.data, linkedBiz],
   )
   const customerOptions = useMemo(
     () =>
       mergeCodeOptions(
-        (customerCodesQuery.data?.data ?? []).map((c) => ({
+        (customerCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({
           value: c.code,
           label: c.name,
         })),
-        linkedCust,
+        linkedCust ?? [],
       ),
     [customerCodesQuery.data, linkedCust],
   )
+
+  const filterCatalogs = [
+    { field: 'job_codes', label: '직무', query: jobCodesQuery },
+    { field: 'tech_codes', label: '기술', query: techCodesQuery },
+    { field: 'exp_codes', label: '전문분야', query: expCodesQuery },
+    { field: 'biz_codes', label: '사업분야', query: bizCodesQuery },
+    { field: 'customer_type_codes', label: '고객유형', query: customerCodesQuery },
+  ] as const
+  const catalogFailed = filterCatalogs.some(({ query }) => query.isError)
+  const hasFilters = hasProjectFilters(projectFilters)
+  const pageOutOfRange = projectMeta != null &&
+    reconcileProjectPage(projectFilters, projectMeta.total) !== projectFilters
 
   const invalidateLocal = async () => {
     await queryClient.invalidateQueries({
@@ -380,11 +419,84 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
           ) : null
         }
       >
-        {(projectsQuery.data?.data ?? []).length === 0 ? (
-          <Typography.Text type="secondary">등록된 프로젝트가 없습니다.</Typography.Text>
-        ) : (
-          <Space direction="vertical" style={{ width: '100%' }} size="middle">
-            {(projectsQuery.data?.data ?? []).map((p) => (
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Space wrap align="start" size={[8, 8]}>
+            {filterCatalogs.map(({ field, label, query }) => (
+              <Select
+                key={field}
+                aria-label={label + ' 필터'}
+                mode="multiple"
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                maxTagCount="responsive"
+                style={{ width: 190 }}
+                placeholder={label + ' 전체'}
+                value={projectFilters[field]?.split(',').filter(Boolean) ?? []}
+                options={(query.data?.data ?? []).map((c) => ({
+                  value: c.code,
+                  label: c.is_active ? c.name : c.name + ' (비활성)',
+                }))}
+                loading={query.isLoading}
+                disabled={query.isLoading || query.isError}
+                onChange={(codes: string[]) =>
+                  applyProjectFilters({ [field]: codes.length ? codes.join(',') : undefined })
+                }
+              />
+            ))}
+            <DatePicker.RangePicker
+              picker="month"
+              format="YYYY-MM"
+              allowEmpty={[true, true]}
+              placeholder={['수행기간 시작', '수행기간 종료']}
+              value={[fromIsoDate(projectFilters.from) ?? null, fromIsoDate(projectFilters.to) ?? null]}
+              onChange={(dates) =>
+                applyProjectFilters({
+                  from: dates?.[0]?.format('YYYY-MM'),
+                  to: dates?.[1]?.format('YYYY-MM'),
+                })
+              }
+            />
+            <Button disabled={!hasFilters} onClick={() => setProjectFilters(resetProjectFilters)}>
+              필터 초기화
+            </Button>
+          </Space>
+          <Typography.Text type="secondary">
+            같은 분류 내 선택은 OR, 서로 다른 분류는 AND 조건입니다. 수행기간은 겹치는 프로젝트를 조회하며 날짜 미상도 포함될 수 있습니다.
+          </Typography.Text>
+          {catalogFailed ? (
+            <Alert
+              type="warning"
+              showIcon
+              message="일부 필터 선택 목록을 불러오지 못했습니다."
+              action={<Button size="small" onClick={() => {
+                for (const { query } of filterCatalogs) {
+                  if (query.isError) void query.refetch()
+                }
+              }}>다시 시도</Button>}
+            />
+          ) : null}
+          {projectsQuery.isError ? (
+            <Alert
+              type="error"
+              showIcon
+              message={apiErrorMessage(projectsQuery.error, '프로젝트 목록을 불러오지 못했습니다.')}
+              action={<Button size="small" onClick={() => void projectsQuery.refetch()}>다시 시도</Button>}
+            />
+          ) : projectsQuery.isLoading || pageOutOfRange ? (
+            <Spin />
+          ) : (
+            <>
+              <Typography.Text type="secondary">
+                {hasFilters ? '검색 결과' : '전체 프로젝트'} {projectMeta?.total ?? 0}건
+              </Typography.Text>
+              {projectRows.length === 0 ? (
+                <Typography.Text type="secondary">
+                  {hasFilters ? '조건에 맞는 프로젝트가 없습니다.' : '등록된 프로젝트가 없습니다.'}
+                </Typography.Text>
+              ) : null}
+              <Space direction="vertical" style={{ width: '100%' }} size="middle">
+            {projectRows.map((p) => (
               <Card
                 key={p.id}
                 type="inner"
@@ -465,8 +577,21 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
                 </div>
               </Card>
             ))}
-          </Space>
-        )}
+              </Space>
+              <Pagination
+                current={projectFilters.page}
+                pageSize={projectFilters.page_size}
+                total={projectMeta?.total ?? 0}
+                showSizeChanger
+                pageSizeOptions={[10, 20, 50]}
+                showTotal={(total, range) => total > 0 ? `${range[0]}–${range[1]} / ${total}건` : '0건'}
+                onChange={(page, pageSize) =>
+                  setProjectFilters((current) => changeProjectPage(current, page, pageSize))
+                }
+              />
+            </>
+          )}
+        </Space>
       </Card>
 
       <Modal
