@@ -2592,13 +2592,20 @@ def test_replace_skills_clears_orphan_evidence_links(client: TestClient, db_sess
     _cleanup_person(db_session, person.id, admin.id)
 
 
-def test_manual_project_update_clears_project_evidence_links(
-    client: TestClient, db_session
+def test_manual_project_update_preserves_unchanged_evidence_links(
+    client: TestClient, db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    from app.db.models.analysis import AnalysisDiffEvidence
     from app.db.models.evidence import Evidence, EvidenceLink
+    from app.db.models.person import PersonProfile
     from app.db.models.project import Project
+    from app.db.models.revision import AuditLog, ProfileRevision
+    from app.db.models.search import SearchIndexJob
+    from app.modules.people.repository import PeopleRepository
+    from app.modules.projects.schemas import ProjectUpdateRequest
+    from app.modules.projects.service import ProjectService
 
+    _ensure_common_codes(db_session)
+    _ensure_code(db_session, "TECH-LANG-JAVA", "TECH", "Java")
     quote = "프로젝트 근거"
     admin = _create_user(
         db_session, login_id=f"ev_ipu_{uuid.uuid4().hex[:10]}", password="Passw0rd!"
@@ -2619,6 +2626,9 @@ def test_manual_project_update_clears_project_evidence_links(
                 "new_value": {
                     "project_name": "수동수정대상",
                     "source_refs": [_source_ref(document, quote_text=quote)],
+                    "skills": [{"code": "TECH-LANG-PYTHON", "raw_value": "Python"}],
+                    "expertise": [{"code": "EXP-AI-RAG", "raw_value": "RAG",
+                                   "evidence_type": "EXPLICIT"}],
                 },
                 "review_status": "ACCEPTED",
             }
@@ -2631,26 +2641,140 @@ def test_manual_project_update_clears_project_evidence_links(
     ).scalar_one()
     ev = _list_evidence_for_doc(db_session, document.id)[0]
     assert _links_for_evidence(db_session, ev.id)
+    project_id = project.id
+    headers = {"X-CSRF-Token": csrf}
 
-    updated = client.patch(
-        f"/api/v1/projects/{project.id}",
-        headers={"X-CSRF-Token": csrf},
-        json={"project_summary": "수기 수정"},
+    # Seed individual links in addition to the real Confirm root link.
+    for field in (
+        "project_name", "project_summary", "skills:TECH-LANG-PYTHON",
+        "expertise:EXP-AI-RAG", "legacy_field",
+    ):
+        db_session.add(EvidenceLink(
+            evidence_id=ev.id, target_type="PROJECT",
+            target_id=project_id, field_name=field,
+        ))
+    db_session.commit()
+
+    other = client.post(
+        f"/api/v1/people/{person.id}/projects",
+        headers=headers, json={"project_name": "Other project"},
     )
-    assert updated.status_code == 200, updated.text
+    assert other.status_code == 201, other.text
+    other_id = uuid.UUID(other.json()["data"]["id"])
+    db_session.add(EvidenceLink(
+        evidence_id=ev.id, target_type="PROJECT",
+        target_id=other_id, field_name="project_name",
+    ))
+    db_session.commit()
 
-    db_session.expire_all()
-    assert (
-        db_session.execute(
-            select(func.count())
-            .select_from(EvidenceLink)
-            .where(
+    def links(target_id):
+        db_session.expire_all()
+        rows = list(db_session.execute(
+            select(EvidenceLink).where(
                 EvidenceLink.target_type == "PROJECT",
-                EvidenceLink.target_id == project.id,
+                EvidenceLink.target_id == target_id,
+            )
+        ).scalars())
+        result = {row.field_name: row.id for row in rows}
+        assert len(result) == len(rows), "unexpected duplicate field links"
+        return result
+
+    original = links(project_id)
+    other_links = links(other_id)
+    assert None in original
+    assert len(original) == 6
+    assert set(other_links) == {"project_name"}
+    initial_version = db_session.get(PersonProfile, person.id).profile_version
+
+    def patch(payload):
+        result = client.patch(
+            f"/api/v1/projects/{project_id}", headers=headers, json=payload
+        )
+        assert result.status_code == 200, result.text
+        return result.json()["data"]
+
+    # Frontend may resend unchanged scalars and all relation arrays.
+    patch({
+        "project_name": "수동수정대상",
+        "project_summary": None,
+        "tech_codes": ["TECH-LANG-PYTHON"],
+        "expertise": [{"exp_code": "EXP-AI-RAG", "evidence_type": "EXPLICIT"}],
+    })
+    assert links(project_id) == original
+
+    patch({"project_summary": "수기 수정"})
+    expected = {
+        key: value for key, value in original.items()
+        if key not in (None, "project_summary", "legacy_field")
+    }
+    assert links(project_id) == expected
+
+    patch({"tech_codes": ["TECH-LANG-JAVA", "TECH-LANG-PYTHON"]})
+    assert links(project_id) == expected
+    patch({"tech_codes": ["TECH-LANG-PYTHON", "TECH-LANG-JAVA"]})
+    assert links(project_id) == expected
+
+    patch({
+        "tech_codes": ["TECH-LANG-JAVA"],
+        "expertise": [{"exp_code": "EXP-AI-RAG", "evidence_type": "INFERRED"}],
+    })
+    assert links(project_id) == {"project_name": original["project_name"]}
+    assert links(other_id) == other_links
+    assert db_session.get(Evidence, ev.id) is not None
+    assert _diff_evidence_for(db_session, diffs[0].id)
+
+    profile = db_session.get(PersonProfile, person.id)
+    version = profile.profile_version
+    assert version == initial_version + 5
+    for revision_no in range(initial_version + 1, version + 1):
+        assert db_session.execute(
+            select(ProfileRevision).where(
+                ProfileRevision.person_id == person.id,
+                ProfileRevision.revision_no == revision_no,
             )
         ).scalar_one()
-        == 0
-    )
+        job = db_session.execute(
+            select(SearchIndexJob).where(
+                SearchIndexJob.person_id == person.id,
+                SearchIndexJob.idempotency_key
+                == f"people:{person.id}:profile:{revision_no}:rebuild",
+            )
+        ).scalar_one()
+        assert job.action == "REBUILD_PERSON"
+        assert job.payload_json["profile_version"] == revision_no
+    assert db_session.execute(
+        select(func.count()).select_from(AuditLog).where(
+            AuditLog.action_type == "PROJECT_UPDATE",
+            AuditLog.target_id == project_id,
+        )
+    ).scalar_one() == 5
+    # A failure after invalidation must restore both the value and link.
+    def boom(self, **_kwargs):
+        raise RuntimeError("revision boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(PeopleRepository, "add_revision", boom)
+        with pytest.raises(RuntimeError, match="revision boom"):
+            ProjectService(db_session).update_project(
+                project_id, ProjectUpdateRequest(project_name="Changed"),
+                actor_user_id=admin.id,
+            )
+        db_session.rollback()
+
+    assert links(project_id) == {"project_name": original["project_name"]}
+    assert db_session.get(Project, project_id).project_name == "수동수정대상"
+    assert db_session.get(PersonProfile, person.id).profile_version == version
+    assert db_session.execute(
+        select(SearchIndexJob).where(
+            SearchIndexJob.idempotency_key
+            == f"people:{person.id}:profile:{version + 1}:rebuild"
+        )
+    ).scalar_one_or_none() is None
+
+    deleted = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
+    assert deleted.status_code == 204, deleted.text
+    assert links(project_id) == {}
+    assert links(other_id) == other_links
     assert db_session.get(Evidence, ev.id) is not None
     assert _diff_evidence_for(db_session, diffs[0].id)
 
