@@ -2669,20 +2669,22 @@ def test_manual_project_update_preserves_unchanged_evidence_links(
 
     def links(target_id):
         db_session.expire_all()
-        return {
-            row.field_name: row.id
-            for row in db_session.execute(
-                select(EvidenceLink).where(
-                    EvidenceLink.target_type == "PROJECT",
-                    EvidenceLink.target_id == target_id,
-                )
-            ).scalars()
-        }
+        rows = list(db_session.execute(
+            select(EvidenceLink).where(
+                EvidenceLink.target_type == "PROJECT",
+                EvidenceLink.target_id == target_id,
+            )
+        ).scalars())
+        result = {row.field_name: row.id for row in rows}
+        assert len(result) == len(rows), "unexpected duplicate field links"
+        return result
 
     original = links(project_id)
     other_links = links(other_id)
     assert None in original
     assert len(original) == 6
+    assert set(other_links) == {"project_name"}
+    initial_version = db_session.get(PersonProfile, person.id).profile_version
 
     def patch(payload):
         result = client.patch(
@@ -2723,24 +2725,29 @@ def test_manual_project_update_preserves_unchanged_evidence_links(
 
     profile = db_session.get(PersonProfile, person.id)
     version = profile.profile_version
-    assert db_session.execute(
-        select(ProfileRevision).where(
-            ProfileRevision.person_id == person.id,
-            ProfileRevision.revision_no == version,
-        )
-    ).scalar_one()
+    assert version == initial_version + 5
+    for revision_no in range(initial_version + 1, version + 1):
+        assert db_session.execute(
+            select(ProfileRevision).where(
+                ProfileRevision.person_id == person.id,
+                ProfileRevision.revision_no == revision_no,
+            )
+        ).scalar_one()
+        job = db_session.execute(
+            select(SearchIndexJob).where(
+                SearchIndexJob.person_id == person.id,
+                SearchIndexJob.idempotency_key
+                == f"people:{person.id}:profile:{revision_no}:rebuild",
+            )
+        ).scalar_one()
+        assert job.action == "REBUILD_PERSON"
+        assert job.payload_json["profile_version"] == revision_no
     assert db_session.execute(
         select(func.count()).select_from(AuditLog).where(
             AuditLog.action_type == "PROJECT_UPDATE",
             AuditLog.target_id == project_id,
         )
     ).scalar_one() == 5
-    assert db_session.execute(
-        select(func.count()).select_from(SearchIndexJob).where(
-            SearchIndexJob.person_id == person.id,
-        )
-    ).scalar_one() > 0
-
     # A failure after invalidation must restore both the value and link.
     def boom(self, **_kwargs):
         raise RuntimeError("revision boom")
@@ -2757,6 +2764,12 @@ def test_manual_project_update_preserves_unchanged_evidence_links(
     assert links(project_id) == {"project_name": original["project_name"]}
     assert db_session.get(Project, project_id).project_name == "수동수정대상"
     assert db_session.get(PersonProfile, person.id).profile_version == version
+    assert db_session.execute(
+        select(SearchIndexJob).where(
+            SearchIndexJob.idempotency_key
+            == f"people:{person.id}:profile:{version + 1}:rebuild"
+        )
+    ).scalar_one_or_none() is None
 
     deleted = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
     assert deleted.status_code == 204, deleted.text
