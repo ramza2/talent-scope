@@ -111,6 +111,13 @@ from app.modules.analysis.docx_native_project_authority import (
     NativeDocxProjectAuthority,
     bind_native_docx_project_authority,
 )
+from app.modules.analysis.docx_native_row_relations import (
+    MAX_BATCHES, RELATIONS_SYSTEM_PROMPT, RowRelationProtocolError,
+    build_relations_user_prompt, plan_relation_batches, serialize_relation_batch,
+)
+from app.modules.analysis.docx_native_relation_grounding import (
+    assemble_row_relations, classify_native_batches,
+)
 from app.modules.analysis.execution_guard import AnalysisAttemptSuperseded, lock_current_attempt
 from app.modules.analysis.token_budget import (
     PromptChatBudget,
@@ -3597,16 +3604,150 @@ class AnalysisService:
                 root_budget=root_budget, reason="root_over_budget"
             )
 
-        projects_doc = _run_projects_adaptive()
-        if native_docx_authority is not None:
-            raw_project_count = len(projects_doc.projects)
-            projects_doc = native_docx_authority.assemble(projects_doc)
-            logger.info(
-                "analysis docx native inventory assembly run_id=%s llm_projects=%s "
-                "native_projects=%s review_rows=%s",
-                base_log.get("analysis_run_id"), raw_project_count,
-                len(projects_doc.projects), len(native_docx_authority.review_indexes()),
+        # V43: only V25 with fully bound V42 native DOCX authority can opt in.
+        # Plan before making any classification chat calls. Structural limits
+        # may retain the V42 path; once selected, failures never re-run PROJECT.
+        native_relation_batches = None
+        if (
+            native_docx_authority is not None
+            and getattr(self.settings, "analysis_docx_native_relations_enabled", False)
+        ):
+            try:
+                native_relation_batches = plan_relation_batches(
+                    (b.row for b in native_docx_authority.rows),
+                    max_batches=min(MAX_BATCHES, int(self.settings.analysis_project_split_max_calls)),
+                )
+            except RowRelationProtocolError:
+                logger.info(
+                    "analysis native row relations planning fallback run_id=%s",
+                    base_log.get("analysis_run_id"),
+                )
+
+        native_relations_catalog = ""
+        if native_relation_batches is not None:
+            native_relations_catalog = self._format_code_catalog(
+                [c for c in codes if catalog_map.get(c.code) == (c.code_type, True)
+                 and c.is_active],
+                aliases, code_types=("JOB", "EXP", "BIZ", "CUSTOMER_TYPE"),
             )
+            # Exact token planning may split only between complete source rows.
+            # Recount immediately before each Chat via _phase_call; the plan
+            # is not a lease on the gateway route.
+            planned = []
+            pending = list(native_relation_batches)
+            max_batches = min(MAX_BATCHES, int(self.settings.analysis_project_split_max_calls))
+            try:
+                while pending:
+                    batch = pending.pop(0)
+                    user_prompt = build_relations_user_prompt(
+                        code_catalog=native_relations_catalog,
+                        document_blocks=serialize_relation_batch(batch),
+                    )
+                    budget = _count_prompt_budget(
+                        phase="projects",
+                        system_prompt=RELATIONS_SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                        output_reserve_ratio=self.settings.analysis_project_output_ratio,
+                        force_recount=True,
+                    )
+                    if budget.fits:
+                        planned.append(batch)
+                    elif len(batch) > 1:
+                        middle = len(batch) // 2
+                        pending[0:0] = [batch[:middle], batch[middle:]]
+                    else:
+                        raise RowRelationProtocolError("single native row exceeds token budget")
+                    if len(planned) + len(pending) > max_batches:
+                        raise RowRelationProtocolError("native token plan exceeds call cap")
+                native_relation_batches = tuple(planned)
+            except RowRelationProtocolError:
+                # No native classification Chat has happened yet.
+                native_relation_batches = None
+                logger.info(
+                    "analysis native row relations token-plan fallback run_id=%s",
+                    base_log.get("analysis_run_id"),
+                )
+            except AIProviderError as exc:
+                # Provider/token-count outage is not a reason to fan out.
+                raise InsufficientCandidateError() from exc
+
+        if native_relation_batches is not None and native_docx_authority is not None:
+            def _classify_batch(blocks: str, index: int) -> dict[str, Any]:
+                # Reuse PROJECT pre-chat exact token budget and existing call cap.
+                # No residual retry or fallback to full-document extraction.
+                return _phase_call(
+                    phase="projects",
+                    system_prompt=RELATIONS_SYSTEM_PROMPT,
+                    build_user_prompt=build_relations_user_prompt,
+                    code_catalog_text=native_relations_catalog,
+                    recovery_retry=False,
+                    document_blocks_override=blocks,
+                    count_toward_staged_budget=False,
+                    count_toward_project_split=True,
+                    chunk_index=index,
+                )
+
+            # Count only server-defined reasons. No response text, row IDs,
+            # code values or evidence fragments in diagnostics.
+            relation_recovery_counts: dict[str, int] = {}
+            recovered_batches = 0
+
+            def _record_relation_diagnostics(index: int, counts: dict[str, int]) -> None:
+                nonlocal recovered_batches
+                if not counts:
+                    return
+                recovered_batches += 1
+                for reason, count in counts.items():
+                    relation_recovery_counts[reason] = relation_recovery_counts.get(reason, 0) + count
+                logger.warning(
+                    "analysis native row relation response recovered run_id=%s "
+                    "batch=%s counts=%s",
+                    base_log.get("analysis_run_id"), index, counts,
+                )
+
+            try:
+                classifications = classify_native_batches(
+                    native_relation_batches, call=_classify_batch,
+                    on_diagnostics=_record_relation_diagnostics,
+                )
+                projects_doc = assemble_row_relations(
+                    native_docx_authority, classifications,
+                    catalog=catalog_map, codes=codes, aliases=aliases,
+                    page_texts=page_texts, allowed_documents=allowed_documents,
+                    max_quote_chars=int(self.settings.analysis_max_quote_chars),
+                )
+            except (RowRelationProtocolError, AIProviderError, ProjectPromptOverBudgetError) as exc:
+                logger.warning(
+                    "analysis native row relations failed run_id=%s error_type=%s calls=%s",
+                    base_log.get("analysis_run_id"), type(exc).__name__, project_split_calls,
+                )
+                raise InsufficientCandidateError() from exc
+            logger.info(
+                "analysis native row relations run_id=%s mode=V43_ROW_RELATIONS "
+                "batches=%s project_calls=%s rows=%s jobs=%s skills=%s expertise=%s "
+                "business_domains=%s customer_types=%s "
+                "response_status=%s recovered_batches=%s recovery_counts=%s",
+                base_log.get("analysis_run_id"), len(native_relation_batches),
+                project_split_calls, len(projects_doc.projects),
+                sum(len(p.jobs) for p in projects_doc.projects),
+                sum(len(p.skills) for p in projects_doc.projects),
+                sum(len(p.expertise) for p in projects_doc.projects),
+                sum(len(p.business_domains) for p in projects_doc.projects),
+                sum(len(p.customer_types) for p in projects_doc.projects),
+                "RECOVERED_RESPONSE" if recovered_batches else "COMPLETE_RESPONSE",
+                recovered_batches, relation_recovery_counts,
+            )
+        else:
+            projects_doc = _run_projects_adaptive()
+            if native_docx_authority is not None:
+                raw_project_count = len(projects_doc.projects)
+                projects_doc = native_docx_authority.assemble(projects_doc)
+                logger.info(
+                    "analysis docx native inventory assembly run_id=%s llm_projects=%s "
+                    "native_projects=%s review_rows=%s",
+                    base_log.get("analysis_run_id"), raw_project_count,
+                    len(projects_doc.projects), len(native_docx_authority.review_indexes()),
+                )
         document_extension_by_id = {
             str(doc.id): str(doc.extension or "").lower().lstrip(".")
             for doc in documents
