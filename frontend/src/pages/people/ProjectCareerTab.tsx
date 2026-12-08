@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Alert,
   Button,
@@ -94,14 +94,16 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
   const projectMeta = projectsQuery.data?.meta
   const projectRows = projectsQuery.data?.data ?? []
 
-  // A mutation or concurrent edit can remove the last row on the last page.
-  // Reconcile only a completed response for the current request, not stale data.
-  useEffect(() => {
-    if (!projectsQuery.isSuccess || projectsQuery.isFetching || !projectMeta) return
-    setProjectFilters((current) =>
-      current === projectFilters ? reconcileProjectPage(current, projectMeta.total) : current,
-    )
-  }, [projectFilters, projectMeta, projectsQuery.isSuccess, projectsQuery.isFetching])
+  // Reconcile a completed current-page response before committing the render.
+  // Guarded same-component state adjustment converges: the page only decreases,
+  // and reconcileProjectPage returns the same object for an in-range page.
+  const reconciledFilters =
+    projectsQuery.isSuccess && !projectsQuery.isFetching && projectMeta
+      ? reconcileProjectPage(projectFilters, projectMeta.total)
+      : projectFilters
+  if (reconciledFilters !== projectFilters) {
+    setProjectFilters(reconciledFilters)
+  }
 
   const applyProjectFilters = (patch: ProjectFilterPatch) => {
     setProjectFilters((current) => changeProjectFilters(current, patch))
@@ -130,17 +132,17 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
     queryFn: () => listCodes({ type: 'CUSTOMER_TYPE' }),
   })
 
-  const linkedJobs = editingProj?.jobs ?? []
-  const linkedSkills = editingProj?.skills ?? []
-  const linkedExp = editingProj?.expertise ?? []
-  const linkedBiz = editingProj?.business_domains ?? []
-  const linkedCust = editingProj?.customer_types ?? []
+  const linkedJobs = editingProj?.jobs
+  const linkedSkills = editingProj?.skills
+  const linkedExp = editingProj?.expertise
+  const linkedBiz = editingProj?.business_domains
+  const linkedCust = editingProj?.customer_types
 
   const jobOptions = useMemo(
     () =>
       mergeCodeOptions(
         (jobCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
-        linkedJobs,
+        linkedJobs ?? [],
       ),
     [jobCodesQuery.data, linkedJobs],
   )
@@ -148,7 +150,7 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
     () =>
       mergeCodeOptions(
         (techCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
-        linkedSkills,
+        linkedSkills ?? [],
       ),
     [techCodesQuery.data, linkedSkills],
   )
@@ -156,7 +158,7 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
     () =>
       mergeCodeOptions(
         (expCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
-        linkedExp,
+        linkedExp ?? [],
       ),
     [expCodesQuery.data, linkedExp],
   )
@@ -164,7 +166,7 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
     () =>
       mergeCodeOptions(
         (bizCodesQuery.data?.data ?? []).filter((c) => c.is_active).map((c) => ({ value: c.code, label: c.name })),
-        linkedBiz,
+        linkedBiz ?? [],
       ),
     [bizCodesQuery.data, linkedBiz],
   )
@@ -175,7 +177,7 @@ export function ProjectCareerTab({ personId, isAdmin, onChanged }: Props) {
           value: c.code,
           label: c.name,
         })),
-        linkedCust,
+        linkedCust ?? [],
       ),
     [customerCodesQuery.data, linkedCust],
   )
