@@ -770,6 +770,7 @@ export function PeopleDetailPage() {
             label: '프로젝트 경력',
             children: (
               <ProjectCareerTab
+                key={personId}
                 personId={personId}
                 isAdmin={canEdit}
                 onChanged={invalidateAll}
