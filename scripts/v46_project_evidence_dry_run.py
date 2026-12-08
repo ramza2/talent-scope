@@ -199,7 +199,7 @@ SELECT p.id::text AS id, p.project_name, p.customer_name,
 FROM project p JOIN person pe ON pe.id = p.person_id
 JOIN person_profile pp ON pp.person_id = pe.id
 WHERE p.id = :pid AND p.person_id = :person
-  AND p.deleted_at IS NULL AND pe.deleted_at IS NULL
+  AND p.deleted_at IS NULL AND pe.deleted_at IS NULL AND pe.status <> 'DELETED'
 """
 EVIDENCES = """
 SELECT e.id, e.document_id, e.page_no, e.quote_text, e.extraction_method,
@@ -211,11 +211,12 @@ SELECT e.id, e.document_id, e.page_no, e.quote_text, e.extraction_method,
        (grp.person_id = :person) AS same_person,
        (pg.id = e.document_page_id AND pg.document_id = e.document_id
            AND pg.page_no = e.page_no) AS page_matches,
-       (e.char_start >= 0 AND e.char_end > e.char_start
-           AND e.char_end - e.char_start = length(e.quote_text)
-           AND substring(pg.extracted_text FROM e.char_start + 1
-                         FOR e.char_end - e.char_start) = e.quote_text)
-           AS offset_matches,
+       CASE WHEN e.char_start >= 0 AND e.char_end > e.char_start
+                 AND e.char_end <= length(pg.extracted_text)
+                 AND e.char_end - e.char_start = length(e.quote_text)
+            THEN substring(pg.extracted_text FROM e.char_start + 1
+                           FOR e.char_end - e.char_start) = e.quote_text
+            ELSE FALSE END AS offset_matches,
        (SELECT count(*) FROM evidence_link l
         WHERE l.evidence_id = e.id AND l.target_type = 'PROJECT'
           AND l.target_id = :pid AND l.field_name = :link_field
@@ -278,6 +279,7 @@ def inventory(conn, limit):
         version = origins[0]["revision_no"]
         meta = confirms[0]["metadata_json"]
         if (not isinstance(meta, dict) or meta.get("profile_version") != version
+                or meta.get("person_id") != str(person)
                 or meta.get("skipped_diff_count") != 0):
             record("REVIEW_REQUIRED", "CONFIRM_AUDIT_UNPROVEN_OR_SKIPPED")
             continue
@@ -317,7 +319,7 @@ def inventory(conn, limit):
               AND created_at > :confirmed AND created_at < :cutoff
             ORDER BY created_at, id LIMIT 201
         """, pid=pid, confirmed=d["confirmed_at"], cutoff=CUTOFF)
-        if len(audits) > 200 or not any(
+        if not audits or len(audits) > 200 or not all(
             audit_supports(a, str(pid), str(person), field, code, expected, revisions)
             for a in audits
         ):
