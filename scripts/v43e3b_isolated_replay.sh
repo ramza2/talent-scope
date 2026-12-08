@@ -18,7 +18,7 @@ git cat-file -e "$TARGET^{commit}"
 git cat-file -e "$TOOL^{commit}"
 git merge-base --is-ancestor "$TARGET" "$TOOL"
 git diff --quiet "$TARGET" "$TOOL" -- backend
-test "$(git diff --name-only "$TARGET" "$TOOL" | sort)" = "$(printf '%s\n' scripts/v43e3b_isolated_replay.py scripts/v43e3b_isolated_replay.sh | sort)"
+test "$(git diff --name-only "$TARGET" "$TOOL" | sort)" = "$(printf '%s\n' scripts/v43e3b_isolated_replay.py scripts/v43e3b_isolated_replay.sh scripts/v43e3r_guard.py scripts/test_v43e3r_guard.py | sort)"
 DC=(docker compose --env-file .env.server -f docker-compose.server.yml -f docker-compose.server.images.yml -f docker-compose.server.v42-flags.yml)
 SERVICES=(api worker beat frontend postgres redis minio)
 declare -A BEFORE
@@ -109,6 +109,7 @@ cleanup() {
     if test -d "$WT"; then
         git -C "$REPO" worktree remove "$WT" >/dev/null 2>&1 || clean=1
     fi
+    if test -f "$CODE/guard.py"; then rm -- "$CODE/guard.py" || clean=1; fi
     rmdir "$CODE" 2>/dev/null || clean=1
     # Exact mktemp path, no shared directory deletion.
     case "$TMP" in /dev/shm/talentscope-v43e3.*) rm -rf -- "$TMP" || clean=1;; *) clean=1;; esac
@@ -130,7 +131,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 check_idle() {
-    local q count gpu
+    local q count
     for q in document analysis index; do
         if ! count="$(docker exec "$PROD_REDIS" redis-cli LLEN "$q")"; then
             echo "RUNNER_BLOCKER: REDIS_QUEUE_UNVERIFIED"
@@ -146,19 +147,7 @@ check_idle() {
             return 1
         fi
     done
-    if [ "$MODE" = --prepare ]; then
-        echo "GPU_GUARD: N/A (no AI calls)"
-        return 0
-    fi
-    if ! gpu="$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits)"; then
-        echo "RUNNER_BLOCKER: GPU_STATUS_UNVERIFIED"
-        return 1
-    fi
-    if ! printf '%s\n' "$gpu" | awk 'NF {n++; if ($1 !~ /^[0-9]+$/ || $1 != 0) bad=1} END {exit !(n==2 && !bad)}'; then
-        echo "RUNNER_BLOCKER: GPU_BUSY_OR_UNVERIFIED"
-        return 1
-    fi
-    echo "GPU_GUARD: PASS"
+    echo "REDIS_QUEUE_GUARD: PASS"
 }
 
 echo "===== 1. pinned source and read-only export ====="
@@ -281,6 +270,14 @@ if ! docker exec -i "$WORKER" python - readiness < "$PY" 2>"$TMP/readiness.err";
     exit 1
 fi
 check_idle
+if [ "$MODE" = --run ]; then
+    # Single bounded observation immediately before the only replay start.
+    git show "$TOOL:scripts/v43e3r_guard.py" > "$CODE/guard.py"
+    python3 "$CODE/guard.py" "$PROD_REDIS" "$WORKER" "$PY"
+    rm -- "$CODE/guard.py"
+else
+    echo "GPU_GUARD: N/A (no AI calls)"
+fi
 STAGE=isolated_replay
 # --prepare performs all local DB and source checks, then exits before LLM.
 # --run executes exactly one analysis after the same checks, with no retry.
