@@ -68,15 +68,16 @@ class GuardTest(unittest.TestCase):
         now = dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc)
         m = dict(deployment_id="id", availability="AVAILABLE", runtime_status="RUNNING",
                  retired_at=None, source="VLLM_PROMETHEUS",
-                 runtime_instance={"container_id": "c"}, sampled_at=now.isoformat(),
+                 runtime_instance={"container_id": "c", "started_at": "start"}, sampled_at=now.isoformat(),
                  num_requests_running=0, num_requests_waiting=0, kv_cache_usage_ratio=0.7)
-        g.metrics({"items": [m]}, "id", "c", now)
+        g.metrics({"items": [m]}, "id", "c", "start", now)
         for patch in (dict(sampled_at=(now-dt.timedelta(seconds=61)).isoformat()),
                       dict(num_requests_waiting=1), dict(kv_cache_usage_ratio=0.71),
-                      dict(runtime_instance={"container_id": "other"}),
+                      dict(runtime_instance={"container_id": "other", "started_at": "start"}),
+                      dict(runtime_instance={"container_id": "c", "started_at": "old"}),
                       dict(availability="UNAVAILABLE"), dict(num_requests_running=None)):
             with self.assertRaises(g.Blocked):
-                g.metrics({"items": [dict(m, **patch)]}, "id", "c", now)
+                g.metrics({"items": [dict(m, **patch)]}, "id", "c", "start", now)
 
 
 if __name__ == "__main__":

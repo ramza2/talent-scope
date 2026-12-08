@@ -59,14 +59,15 @@ def route_identity(body):
     return deployment, version
 
 
-def metrics(body, deployment, container, now):
+def metrics(body, deployment, container, started, now):
     items = body["items"]
     require(type(items) is list and len(items) == 1, "METRICS_UNVERIFIED")
     m = items[0]
     require(m["deployment_id"] == deployment and m["availability"] == "AVAILABLE"
             and m["runtime_status"] == "RUNNING" and m["retired_at"] is None
             and m["source"] == "VLLM_PROMETHEUS"
-            and m["runtime_instance"]["container_id"] == container, "METRICS_UNVERIFIED")
+            and m["runtime_instance"]["container_id"] == container
+            and m["runtime_instance"]["started_at"] == started, "METRICS_UNVERIFIED")
     sampled = dt.datetime.fromisoformat(m["sampled_at"].replace("Z", "+00:00"))
     require(sampled.tzinfo is not None, "METRICS_TIME_UNVERIFIED")
     require(0 <= (now - sampled).total_seconds() <= MAX_AGE, "METRICS_STALE")
@@ -161,7 +162,9 @@ class Live:
         # Fixed local read-only GET. No redirects, credentials or external URLs.
         code = (
             "import sys,urllib.request,json;"
-            "op=urllib.request.build_opener(urllib.request.ProxyHandler({}));"
+            "no_redirect=type('NoRedirect',(urllib.request.HTTPRedirectHandler,),"
+            "{'redirect_request':lambda *a,**kw:None});"
+            "op=urllib.request.build_opener(urllib.request.ProxyHandler({}),no_redirect());"
             "r=op.open('http://127.0.0.1:'+sys.argv[1]+sys.argv[2],timeout=4);"
             "assert r.geturl()=='http://127.0.0.1:'+sys.argv[1]+sys.argv[2];"
             "data=r.read(1048577);assert len(data)<=1048576;"
@@ -195,8 +198,8 @@ class Live:
         require(type(container) is str and re.fullmatch(r"[0-9a-f]{12,64}", container),
                 "RUNTIME_INSTANCE_UNVERIFIED")
         actual = self.cmd(deadline, "docker", "inspect", "--format",
-                          "{{.Id}} {{.State.Running}}", container).split()
-        require(len(actual) == 2 and actual[0].startswith(container)
+                          "{{.Id}} {{.State.Running}} {{.State.StartedAt}}", container).split()
+        require(len(actual) == 3 and actual[0].startswith(container)
                 and actual[1] == "true", "RUNTIME_INSTANCE_UNVERIFIED")
         assignments = d["gpu_assignments"]
         require(type(assignments) is list and bool(assignments), "GPU_MAPPING_UNVERIFIED")
@@ -211,7 +214,7 @@ class Live:
             targets.append(gpu["gpu_uuid"])
         require(len(set(targets)) == len(targets), "GPU_MAPPING_UNVERIFIED")
         targets = tuple(sorted(targets))
-        key = (gateway, backend, deployment, version, actual[0], targets)
+        key = (gateway, backend, deployment, version, actual[0], actual[2], targets)
         if self.pinned is None:
             self.pinned = key
         require(key == self.pinned, "DEPLOYMENT_CHANGED")
@@ -225,11 +228,13 @@ class Live:
                               "python", "-", "readiness", stdin=f.read())
         require(result.strip() == "ACTIVE_ANALYSIS_GUARD: PASS", "ACTIVE_ANALYSIS_UNVERIFIED")
         body = b("/api/v1/observability/runtime/latest?deployment_id=" + deployment)
-        # ModelOps snapshots may use the full Docker ID or its registered prefix.
-        metrics(body, deployment, container, dt.datetime.now(dt.timezone.utc))
+        metrics(body, deployment, actual[0], actual[2], dt.datetime.now(dt.timezone.utc))
         values = gpu_values(self.cmd(deadline, "nvidia-smi", "--query-gpu=uuid,utilization.gpu",
                                      "--format=csv,noheader,nounits"), targets)
         require(route_identity(g(route_path)) == (deployment, version), "DEPLOYMENT_CHANGED")
+        require(self.cmd(deadline, "docker", "inspect", "--format",
+                         "{{.Id}} {{.State.Running}} {{.State.StartedAt}}",
+                         container).split() == actual, "DEPLOYMENT_CHANGED")
         require(self.service(deadline, "gateway") == gateway
                 and self.service(deadline, "backend") == backend, "DEPLOYMENT_CHANGED")
         return key, values
