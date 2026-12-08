@@ -21,6 +21,10 @@ from app.modules.people.finalize import finalize_confirmed_profile_change
 from app.modules.people.repository import PeopleRepository
 from app.modules.people.schemas import CodeRef, PageMeta
 from app.modules.people.visibility import ensure_person_readable
+from app.modules.projects.evidence_policy import (
+    invalidated_project_fields,
+    project_evidence_values,
+)
 from app.modules.projects.repository import ProjectRepository
 from app.modules.projects.schemas import (
     ALLOWED_EVIDENCE,
@@ -139,8 +143,11 @@ class ProjectService:
             updated_at=project.updated_at,
         )
 
-    def _audit_slice(self, project: Project) -> dict:
-        detail = self._to_detail(project)
+    def _audit_slice(
+        self, project: Project, *, detail: ProjectDetail | None = None
+    ) -> dict:
+        if detail is None:
+            detail = self._to_detail(project)
         return {
             "id": str(detail.id),
             "person_id": str(detail.person_id),
@@ -276,12 +283,9 @@ class ProjectService:
         person, profile = self._require_person_profile(
             project.person_id, for_update=True
         )
-        before = self._audit_slice(project)
-        from app.modules.evidence.repository import EvidenceRepository
-
-        EvidenceRepository(self.db).delete_links_for_target(
-            target_type="PROJECT", target_id=project.id
-        )
+        before_detail = self._to_detail(project)
+        before = self._audit_slice(project, detail=before_detail)
+        before_values = project_evidence_values(before_detail)
         fields_set = payload.model_fields_set
 
         scalar_map = {
@@ -331,7 +335,26 @@ class ProjectService:
         project.source_type = "USER"
         self.repo.touch(project)
 
-        after = self._audit_slice(project)
+        after_detail = self._to_detail(project)
+        after = self._audit_slice(project, detail=after_detail)
+        after_values = project_evidence_values(after_detail)
+        if before_values != after_values:
+            from app.modules.evidence.repository import EvidenceRepository
+
+            evidence_repo = EvidenceRepository(self.db)
+            links = evidence_repo.list_links_for_target(
+                target_type="PROJECT", target_id=project.id
+            )
+            invalidated = invalidated_project_fields(
+                before_values, after_values, (link.field_name for link, _ in links)
+            )
+            if invalidated:
+                evidence_repo.delete_links_for_target(
+                    target_type="PROJECT",
+                    target_id=project.id,
+                    field_names=invalidated,
+                )
+
         finalize_confirmed_profile_change(
             self.people_repo,
             person=person,
