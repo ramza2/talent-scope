@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  Alert,
   Button,
   Form,
   Input,
@@ -14,7 +15,7 @@ import {
 } from 'antd'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import type { ColumnsType } from 'antd/es/table'
 
 import { apiErrorMessage } from '@/api/errors'
@@ -35,6 +36,14 @@ import {
   getProfileFreshness,
   profileFreshnessTagColor,
 } from '@/pages/people/profileFreshness'
+import {
+  PEOPLE_PAGE_SIZES, PEOPLE_SORT_OPTIONS,
+  applyPeopleListSearch, changePeopleListPage, changePeopleListSort,
+  createPeopleListState, normalizePeopleScroll, parsePeopleListState,
+  peopleListOrigin, reconcilePeopleListPage,
+  type PeopleListDraft, type PeopleListOwner, type PeopleListRouteState,
+  type PeopleListSort,
+} from '@/pages/people/peopleListState'
 
 const BASE_STATUS_OPTIONS: Array<{ value: PersonStatus | ''; label: string }> = [
   { value: '', label: '상태 전체' },
@@ -51,58 +60,120 @@ const GRADE_OPTIONS = [
   })),
 ]
 
-type Filters = {
-  q: string
-  status: PersonStatus | ''
-  grade: TechnicalGrade | ''
-  job_codes: string
-  tech_codes: string
-  exp_codes: string
-  affiliation: string
-  page: number
-  page_size: number
+export function PeopleListPage() {
+  const { data: me } = useAuthMe()
+  return me ? <PeopleListContent key={me.id + ':' + me.role} owner={me} /> : null
 }
 
-export function PeopleListPage() {
+function PeopleListContent({ owner }: { owner: PeopleListOwner }) {
   const navigate = useNavigate()
+  const location = useLocation()
+  const navigationType = useNavigationType()
   const queryClient = useQueryClient()
-  const { data: me } = useAuthMe()
-  const isAdmin = me?.role === 'ADMIN'
+  const isAdmin = owner.role === 'ADMIN'
   const statusOptions = isAdmin
     ? [...BASE_STATUS_OPTIONS, { value: 'DELETED' as const, label: PERSON_STATUS_LABELS.DELETED }]
     : BASE_STATUS_OPTIONS
 
-  const [filters, setFilters] = useState<Filters>({
-    q: '',
-    status: '',
-    grade: '',
-    job_codes: '',
-    tech_codes: '',
-    exp_codes: '',
-    affiliation: '',
-    page: 1,
-    page_size: 20,
-  })
-  const [draft, setDraft] = useState(filters)
+  // Keep the list's own history entry authoritative; no URL or global storage.
+  const state = useMemo(
+    () => parsePeopleListState(location.state, owner),
+    [location.state, owner],
+  )
+  const filters = state.applied
+  const draft = state.draft
+  const pendingScroll = useRef<number | null>(state.scrollY)
+  const openingDetail = useRef(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [form] = Form.useForm()
 
-  const queryKey = ['people', filters] as const
-  const { data, isLoading, isFetching } = useQuery({
-    queryKey,
-    queryFn: () =>
-      listPeople({
-        q: filters.q || undefined,
-        status: filters.status || undefined,
-        grade: filters.grade || undefined,
-        job_codes: filters.job_codes || undefined,
-        tech_codes: filters.tech_codes || undefined,
-        exp_codes: filters.exp_codes || undefined,
-        affiliation: filters.affiliation || undefined,
-        page: filters.page,
-        page_size: filters.page_size,
+  const persist = useCallback(
+    (next: PeopleListRouteState, flushSync = false) =>
+      navigate('/people', {
+        replace: true,
+        preventScrollReset: true,
+        flushSync,
+        state: { peopleList: next },
       }),
+    [navigate],
+  )
+
+  const updateDraft = (patch: Partial<PeopleListDraft>) => {
+    pendingScroll.current = null
+    void persist({
+      ...state,
+      draft: { ...draft, ...patch },
+      scrollY: normalizePeopleScroll(window.scrollY),
+    }, true)
+  }
+
+  const applyState = (next: PeopleListRouteState) => {
+    if (next === state) return
+    pendingScroll.current = null
+    void persist(next, true)
+    window.scrollTo(0, 0)
+  }
+
+  // Preserve query invalidation via the existing ['people'] prefix while
+  // isolating list results for different authenticated users / roles.
+  const queryKey = ['people', 'list', owner.id, owner.role, filters] as const
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
+    queryKey,
+    queryFn: () => listPeople({
+      q: filters.q || undefined,
+      status: filters.status || undefined,
+      grade: filters.grade || undefined,
+      job_codes: filters.job_codes || undefined,
+      tech_codes: filters.tech_codes || undefined,
+      exp_codes: filters.exp_codes || undefined,
+      affiliation: filters.affiliation || undefined,
+      sort: filters.sort,
+      page: filters.page,
+      page_size: filters.page_size,
+    }),
+    refetchOnMount: 'always',
   })
+
+  const hasCurrentResult = Boolean(
+    data && !isFetching && !isError &&
+    data.meta.page === filters.page && data.meta.page_size === filters.page_size,
+  )
+  const reconciled = hasCurrentResult && data
+    ? reconcilePeopleListPage(state, data.meta.total) : state
+
+  useEffect(() => {
+    if (reconciled !== state) void persist(reconciled)
+  }, [reconciled, state, persist])
+
+  // A PUSH or POP to the list may reuse the same route component.
+  // REPLACE writes our current state without scheduling another restoration.
+  useLayoutEffect(() => {
+    if (navigationType !== 'REPLACE') pendingScroll.current = state.scrollY
+  }, [location.key, navigationType, state.scrollY])
+
+  useLayoutEffect(() => {
+    if (!hasCurrentResult || reconciled !== state || pendingScroll.current === null) return
+    const requested = pendingScroll.current
+    const frame = window.requestAnimationFrame(() => {
+      if (pendingScroll.current !== requested) return
+      pendingScroll.current = null
+      const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+      window.scrollTo(0, Math.min(requested, maxY))
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [hasCurrentResult, reconciled, state, location.key])
+
+  const openDetail = async (personId: string) => {
+    if (openingDetail.current) return
+    openingDetail.current = true
+    try {
+      pendingScroll.current = null
+      await persist({ ...state, scrollY: normalizePeopleScroll(window.scrollY) }, true)
+      await navigate('/people/' + personId, { state: peopleListOrigin(owner) })
+    } finally {
+      openingDetail.current = false
+    }
+  }
 
   const jobOptionsQuery = useQuery({
     queryKey: ['codes', 'JOB', 'people-filter'],
@@ -124,7 +195,7 @@ export function PeopleListPage() {
       setCreateOpen(false)
       form.resetFields()
       await queryClient.invalidateQueries({ queryKey: ['people'] })
-      navigate(`/people/${res.data.id}`)
+      await openDetail(res.data.id)
     },
     onError: (error) => message.error(apiErrorMessage(error, '인력 등록에 실패했습니다.')),
   })
@@ -207,12 +278,7 @@ export function PeopleListPage() {
     [],
   )
 
-  const applySearch = () =>
-    setFilters({
-      ...draft,
-      page: 1,
-      page_size: filters.page_size,
-    })
+  const applySearch = () => applyState(applyPeopleListSearch(state))
 
   return (
     <div>
@@ -236,7 +302,7 @@ export function PeopleListPage() {
           allowClear
           style={{ width: 180 }}
           value={draft.q}
-          onChange={(e) => setDraft((p) => ({ ...p, q: e.target.value }))}
+          onChange={(e) => updateDraft({ q: e.target.value })}
           onPressEnter={applySearch}
         />
         <Select
@@ -246,7 +312,7 @@ export function PeopleListPage() {
           placeholder="직무"
           style={{ width: 180 }}
           value={draft.job_codes || undefined}
-          onChange={(v) => setDraft((p) => ({ ...p, job_codes: v || '' }))}
+          onChange={(v) => updateDraft({ job_codes: v || '' })}
           options={(jobOptionsQuery.data?.data ?? []).map((c) => ({
             value: c.code,
             label: c.name,
@@ -255,7 +321,7 @@ export function PeopleListPage() {
         <Select
           style={{ width: 150 }}
           value={draft.grade}
-          onChange={(v) => setDraft((p) => ({ ...p, grade: v }))}
+          onChange={(v) => updateDraft({ grade: v })}
           options={GRADE_OPTIONS}
         />
         <Select
@@ -265,7 +331,7 @@ export function PeopleListPage() {
           placeholder="기술"
           style={{ width: 180 }}
           value={draft.tech_codes || undefined}
-          onChange={(v) => setDraft((p) => ({ ...p, tech_codes: v || '' }))}
+          onChange={(v) => updateDraft({ tech_codes: v || '' })}
           options={(techOptionsQuery.data?.data ?? []).map((c) => ({
             value: c.code,
             label: c.name,
@@ -278,7 +344,7 @@ export function PeopleListPage() {
           placeholder="전문분야"
           style={{ width: 180 }}
           value={draft.exp_codes || undefined}
-          onChange={(v) => setDraft((p) => ({ ...p, exp_codes: v || '' }))}
+          onChange={(v) => updateDraft({ exp_codes: v || '' })}
           options={(expOptionsQuery.data?.data ?? []).map((c) => ({
             value: c.code,
             label: c.name,
@@ -289,53 +355,65 @@ export function PeopleListPage() {
           allowClear
           style={{ width: 140 }}
           value={draft.affiliation}
-          onChange={(e) => setDraft((p) => ({ ...p, affiliation: e.target.value }))}
+          onChange={(e) => updateDraft({ affiliation: e.target.value })}
         />
         <Select
           style={{ width: 140 }}
           value={draft.status}
-          onChange={(v) => setDraft((p) => ({ ...p, status: v }))}
+          onChange={(v) => updateDraft({ status: v })}
           options={statusOptions}
         />
         <Button type="primary" icon={<ReloadOutlined />} loading={isFetching} onClick={applySearch}>
           검색
         </Button>
         <Button
-          onClick={() => {
-            const reset = {
-              q: '',
-              status: '' as const,
-              grade: '' as const,
-              job_codes: '',
-              tech_codes: '',
-              exp_codes: '',
-              affiliation: '',
-              page: 1,
-              page_size: 20,
-            }
-            setDraft(reset)
-            setFilters(reset)
-          }}
+          onClick={() => applyState(createPeopleListState(owner))}
         >
           초기화
         </Button>
       </Space>
 
+      <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 12 }}>
+        <Typography.Text>
+          {data && !isError ? '검색결과 ' + data.meta.total.toLocaleString() + '명' : '검색결과 —'}
+        </Typography.Text>
+        <Space>
+          <Typography.Text type="secondary">정렬</Typography.Text>
+          <Select<PeopleListSort>
+            aria-label="인력 목록 정렬"
+            style={{ width: 160 }}
+            value={filters.sort}
+            options={PEOPLE_SORT_OPTIONS}
+            onChange={(sort) => applyState(changePeopleListSort(state, sort))}
+          />
+        </Space>
+      </Space>
+      {isError && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title={apiErrorMessage(error, '인력 목록을 조회하지 못했습니다.')}
+          action={<Button size="small" onClick={() => void refetch()}>다시 시도</Button>}
+        />
+      )}
+
       <Table
         rowKey="id"
         loading={isLoading}
         columns={columns}
-        dataSource={data?.data ?? []}
+        dataSource={isError ? [] : data?.data ?? []}
         onRow={(row) => ({
-          onClick: () => navigate(`/people/${row.id}`),
+          onClick: () => { void openDetail(row.id) },
           style: { cursor: 'pointer' },
         })}
         pagination={{
           current: filters.page,
           pageSize: filters.page_size,
-          total: data?.meta.total ?? 0,
+          total: isError ? 0 : data?.meta.total ?? 0,
           showSizeChanger: true,
-          onChange: (page, pageSize) => setFilters((p) => ({ ...p, page, page_size: pageSize })),
+          pageSizeOptions: [...PEOPLE_PAGE_SIZES],
+          onChange: (page, pageSize) => applyState(changePeopleListPage(state, page, pageSize)),
         }}
       />
 
