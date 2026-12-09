@@ -247,6 +247,10 @@ def test_user_cannot_mutate_people(client: TestClient, db_session) -> None:
         )
         assert client.get(f"/api/v1/people/{person_id}").status_code == 200
         assert client.get(f"/api/v1/people/{person_id}/revisions").status_code == 403
+        assert (
+            client.get(f"/api/v1/people/{person_id}/revisions/1/comparison").status_code
+            == 403
+        )
     finally:
         if person_id:
             _cleanup_person(db_session, person_id)
@@ -496,6 +500,137 @@ def test_revisions_latest_first(client: TestClient, db_session) -> None:
         assert data[0]["snapshot"]["profile"]["profile_summary"] == "updated"
     finally:
         if person_id:
+            _cleanup_person(db_session, person_id)
+        _cleanup_user(db_session, admin.id)
+
+
+def test_revision_comparison_exact_pair_and_pagination(client: TestClient, db_session) -> None:
+    """Use only synthetic rows for two test people; no production fixtures."""
+    from app.db.models.revision import AuditLog, ProfileRevision
+    from app.db.models.search import SearchIndexJob
+
+    suffix = uuid.uuid4().hex[:8]
+    admin = _create_user(db_session, login_id=f"a_{suffix}", password="Secret123!", role="ADMIN")
+    person_ids = []
+    try:
+        unknown = uuid.uuid4()
+        assert client.get(f"/api/v1/people/{unknown}/revisions/1/comparison").status_code == 401
+        csrf = _login(client, admin.login_id)
+        for label in ("Main", "Other"):
+            response = client.post(
+                "/api/v1/people",
+                headers={"X-CSRF-Token": csrf},
+                json={"name": f"{label}_{suffix}"},
+            )
+            assert response.status_code == 201, response.text
+            person_ids.append(uuid.UUID(response.json()["data"]["id"]))
+        person_id, other_id = person_ids
+
+        # Deliberately omit v2 for the main person, and create enough history
+        # that v16 and v15 lie on opposite sides of a ten-row page boundary.
+        db_session.add_all(
+            [
+                ProfileRevision(
+                    person_id=person_id,
+                    revision_no=no,
+                    source_type="AI_CONFIRMED" if no == 16 else "USER",
+                    created_by=admin.id if no != 15 else None,
+                    snapshot_json={"profile": {"name": f"synthetic-{no}", "profile_version": no}},
+                )
+                for no in range(3, 26)
+            ]
+        )
+        # A different person has v2 only. It must never be used as the
+        # predecessor of the main person's v3.
+        db_session.execute(
+            delete(ProfileRevision).where(ProfileRevision.person_id == other_id)
+        )
+        db_session.add(
+            ProfileRevision(
+                person_id=other_id,
+                revision_no=2,
+                source_type="MIGRATION",
+                snapshot_json={"profile": {"name": "other-only"}},
+            )
+        )
+        db_session.commit()
+
+        def counts():
+            from sqlalchemy import func
+
+            return tuple(
+                db_session.scalar(select(func.count()).select_from(model).where(predicate))
+                for model, predicate in (
+                    (ProfileRevision, ProfileRevision.person_id.in_(person_ids)),
+                    (AuditLog, AuditLog.target_id.in_(person_ids)),
+                    (SearchIndexJob, SearchIndexJob.person_id.in_(person_ids)),
+                )
+            )
+
+        before = counts()
+        root = f"/api/v1/people/{person_id}/revisions"
+
+        def compare(no):
+            response = client.get(f"{root}/{no}/comparison")
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        page1 = client.get(root, params={"page": 1, "page_size": 10}).json()
+        page2 = client.get(root, params={"page": 2, "page_size": 10}).json()
+        assert page1["meta"]["total"] == 24
+        assert [r["revision_no"] for r in page1["data"]] == list(range(25, 15, -1))
+        assert page2["data"][0]["revision_no"] == 15
+
+        pair = compare(16)
+        assert pair["current"] == page1["data"][-1]
+        assert pair["previous"] == page2["data"][0]
+        assert pair["current"]["source_type"] == "AI_CONFIRMED"
+        assert pair["current"]["created_by_name"] == "Tester"
+        assert pair["previous"]["created_by"] is None
+        assert pair["previous"]["created_by_name"] is None
+        assert pair["previous"]["snapshot"]["profile"]["name"] == "synthetic-15"
+
+        # Insert a newer revision: selected historical pair must not shift.
+        db_session.add(
+            ProfileRevision(
+                person_id=person_id,
+                revision_no=26,
+                source_type="SYSTEM",
+                snapshot_json={"profile": {"profile_version": 26}},
+            )
+        )
+        db_session.commit()
+        after_insert = counts()
+        assert after_insert == (before[0] + 1, before[1], before[2])
+        assert compare(16) == pair
+        assert compare(26)["previous"]["revision_no"] == 25
+
+        gap = compare(3)
+        assert gap["current"]["revision_no"] == 3
+        assert gap["previous"]["revision_no"] == 1
+        assert compare(1)["previous"] is None
+
+        other_root = f"/api/v1/people/{other_id}/revisions"
+        other = client.get(f"{other_root}/2/comparison")
+        assert other.status_code == 200, other.text
+        assert other.json()["data"]["previous"] is None
+        assert other.json()["data"]["current"]["snapshot"]["profile"]["name"] == "other-only"
+
+        for url in (
+            f"{root}/2/comparison",
+            f"{root}/27/comparison",
+            f"{other_root}/25/comparison",
+            f"/api/v1/people/{unknown}/revisions/1/comparison",
+        ):
+            assert client.get(url).status_code == 404
+
+        for no in ("0", "-1", "2147483648", "abc"):
+            assert client.get(f"{root}/{no}/comparison").status_code in (400, 422)
+
+        assert counts() == after_insert
+    finally:
+        db_session.rollback()
+        for person_id in person_ids:
             _cleanup_person(db_session, person_id)
         _cleanup_user(db_session, admin.id)
 

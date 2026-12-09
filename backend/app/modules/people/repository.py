@@ -445,6 +445,28 @@ class PeopleRepository:
         )
         return rows, total
 
+    def revision_comparison_rows(
+        self, person_id: UUID, *, revision_no: int
+    ) -> list[tuple[ProfileRevision, str | None]]:
+        """Read at most the selected revision and its nearest older stored revision.
+
+        A single statement keeps the pair independent of list pagination and
+        concurrent insertion of newer revisions. The caller must check that
+        the first row exactly matches revision_no.
+        """
+        return list(
+            self.db.execute(
+                select(ProfileRevision, AppUser.name)
+                .outerjoin(AppUser, AppUser.id == ProfileRevision.created_by)
+                .where(
+                    ProfileRevision.person_id == person_id,
+                    ProfileRevision.revision_no <= revision_no,
+                )
+                .order_by(ProfileRevision.revision_no.desc())
+                .limit(2)
+            ).all()
+        )
+
     def recent_projects(self, person_id: UUID, *, limit: int = 5) -> list[Project]:
         return list(
             self.db.execute(

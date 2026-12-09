@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -22,6 +22,7 @@ from app.modules.people.schemas import (
     PersonDetailResponse,
     PersonStatusUpdateRequest,
     ProfileUpdateRequest,
+    RevisionComparisonResponse,
     RevisionListResponse,
     SkillsReplaceRequest,
 )
@@ -163,3 +164,18 @@ def list_revisions(
 ) -> RevisionListResponse:
     items, meta = service.list_revisions(person_id, page=page, page_size=page_size)
     return RevisionListResponse(data=items, meta=meta)
+
+
+@router.get(
+    "/{person_id}/revisions/{revision_no}/comparison",
+    response_model=RevisionComparisonResponse,
+)
+def get_revision_comparison(
+    person_id: UUID,
+    revision_no: int = Path(ge=1, le=2147483647),
+    _admin: AuthenticatedContext = Depends(require_admin),
+    service: PeopleService = Depends(get_people_service),
+) -> RevisionComparisonResponse:
+    return RevisionComparisonResponse(
+        data=service.get_revision_comparison(person_id, revision_no=revision_no)
+    )
