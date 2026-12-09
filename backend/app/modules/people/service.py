@@ -40,6 +40,7 @@ from app.modules.people.schemas import (
     ProfileFields,
     ProfileUpdateRequest,
     RecentProject,
+    RevisionComparison,
     RevisionItem,
     SkillItem,
     SkillsReplaceRequest,
@@ -688,3 +689,28 @@ class PeopleService:
             total_pages=math.ceil(total / page_size) if total else 0,
         )
         return items, meta
+
+    def get_revision_comparison(
+        self, person_id: UUID, *, revision_no: int
+    ) -> RevisionComparison:
+        self._require_person(person_id)
+        if not 1 <= revision_no <= 2147483647:
+            raise ValidationAppError("revision_no는 유효한 양의 정수여야 합니다.")
+        rows = self.repo.revision_comparison_rows(person_id, revision_no=revision_no)
+        if not rows or rows[0][0].revision_no != revision_no:
+            raise NotFoundError("선택한 변경이력을 찾을 수 없습니다.")
+        items = [
+            RevisionItem(
+                revision_no=rev.revision_no,
+                source_type=rev.source_type,
+                created_by=rev.created_by,
+                created_by_name=name,
+                created_at=rev.created_at,
+                snapshot=rev.snapshot_json,
+            )
+            for rev, name in rows
+        ]
+        return RevisionComparison(
+            current=items[0],
+            previous=items[1] if len(items) == 2 else None,
+        )

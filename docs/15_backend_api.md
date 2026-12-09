@@ -297,6 +297,20 @@ Response 예:
 | `PUT` | `/people/{person_id}/skills` | ADMIN | 기술 Set 저장 |
 | `PUT` | `/people/{person_id}/expertise` | ADMIN | 전문분야 Set 저장 |
 | `GET` | `/people/{person_id}/revisions` | ADMIN | Profile Revision 조회 |
+| `GET` | `/people/{person_id}/revisions/{revision_no}/comparison` | ADMIN | 선택 Revision 및 직전 저장 Revision 비교 조회 |
+
+### Revision 비교 조회
+
+`GET /people/{person_id}/revisions/{revision_no}/comparison`
+
+- ADMIN 전용 읽기 API. 기존 목록 API와 독립적으로 페이지 위치에 관계없이 선택한 번호를 조회한다.
+- `revision_no`는 1 이상 2147483647 이하의 정수.
+- 응답: `{"data":{"current": RevisionItem, "previous": RevisionItem | null}}`. 두 항목의 필드는 기존 Revision 목록과 동일하다.
+- `current`는 정확히 요청 번호인 Revision, `previous`는 동일 인력의 요청 번호 미만 중 가장 큰 번호의 저장 Revision이다. 번호가 연속이라는 가정은 하지 않는다.
+- 이전 이력이 없으면 `previous: null`. 최초 v1과 이전 기록이 누락된 v2 이상은 화면에서 구분한다.
+- 요청 인력 또는 정확한 Revision이 없으면 404. 일반 사용자 403, 미인증 401은 기존 정책을 따른다.
+- Snapshot은 저장된 원본 그대로 반환한다. 현재 프로필, Audit Log, AI Candidate를 대체 비교 대상으로 사용하지 않는다.
+- DB 및 Snapshot 변경, AI 호출, Index Job 생성 없음.
 
 기술등급 DB/API 코드는 다음을 사용한다.
 

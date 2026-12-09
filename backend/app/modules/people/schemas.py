@@ -248,3 +248,12 @@ class RevisionItem(BaseModel):
 class RevisionListResponse(BaseModel):
     data: list[RevisionItem]
     meta: PageMeta
+
+
+class RevisionComparison(BaseModel):
+    current: RevisionItem
+    previous: RevisionItem | None
+
+
+class RevisionComparisonResponse(BaseModel):
+    data: RevisionComparison

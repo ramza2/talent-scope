@@ -5,6 +5,7 @@ import type { ColumnsType } from 'antd/es/table'
 
 import { apiErrorMessage } from '@/api/errors'
 import { listPersonRevisions, type RevisionItem } from '@/api/people'
+import { RevisionComparisonPanel } from '@/pages/people/RevisionComparisonPanel'
 import {
   changeRevisionPage,
   createRevisionPageState,
@@ -91,18 +92,14 @@ export function RevisionsTab({ personId }: { personId: string }) {
         title={selectedRevision ? `Revision v${selectedRevision.revision_no}` : 'Revision'}
         open={selectedRevision !== null}
         onClose={() => setSelectedRevision(null)}
-        width={560}
+        width="min(960px, 100vw)"
       >
         {selectedRevision ? (
-          <>
-            <Typography.Paragraph>
-              {selectedRevision.source_type} · {selectedRevision.created_by_name || '—'} ·{' '}
-              {new Date(selectedRevision.created_at).toLocaleString()}
-            </Typography.Paragraph>
-            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
-              {JSON.stringify(selectedRevision.snapshot, null, 2)}
-            </pre>
-          </>
+          <RevisionComparisonPanel
+            key={selectedRevision.revision_no}
+            personId={personId}
+            selected={selectedRevision}
+          />
         ) : null}
       </Drawer>
     </Space>
