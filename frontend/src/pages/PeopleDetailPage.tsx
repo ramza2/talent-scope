@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   Descriptions,
-  Drawer,
   Form,
   Input,
   InputNumber,
@@ -12,7 +11,6 @@ import {
   Select,
   Space,
   Switch,
-  Table,
   Tabs,
   Tag,
   Typography,
@@ -20,7 +18,6 @@ import {
 } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
-import type { ColumnsType } from 'antd/es/table'
 
 import { apiErrorMessage } from '@/api/errors'
 import { ApiError } from '@/api/client'
@@ -31,7 +28,6 @@ import {
   PERSON_STATUS_LABELS,
   formatCareerMonths,
   getPerson,
-  listPersonRevisions,
   replacePersonExpertise,
   replacePersonJobs,
   replacePersonSkills,
@@ -40,13 +36,13 @@ import {
   type JobType,
   type PersonDetail,
   type PersonStatus,
-  type RevisionItem,
   type TechnicalGrade,
 } from '@/api/people'
 import { useAuthMe } from '@/app/auth'
 import { DocumentsTab } from '@/pages/people/DocumentsTab'
 import { EducationCertTab } from '@/pages/people/EducationCertTab'
 import { ProjectCareerTab } from '@/pages/people/ProjectCareerTab'
+import { RevisionsTab } from '@/pages/people/RevisionsTab'
 import {
   PROFILE_FRESHNESS_LABELS,
   getProfileFreshness,
@@ -115,8 +111,6 @@ export function PeopleDetailPage() {
   const [jobsOpen, setJobsOpen] = useState(false)
   const [skillsOpen, setSkillsOpen] = useState(false)
   const [expertiseOpen, setExpertiseOpen] = useState(false)
-  const [revisionOpen, setRevisionOpen] = useState(false)
-  const [selectedRevision, setSelectedRevision] = useState<RevisionItem | null>(null)
 
   const [profileForm] = Form.useForm()
   const [jobsForm] = Form.useForm()
@@ -130,12 +124,6 @@ export function PeopleDetailPage() {
     enabled: Boolean(personId),
   })
   const person = data?.data
-
-  const revisionsQuery = useQuery({
-    queryKey: ['people', personId, 'revisions'],
-    queryFn: () => listPersonRevisions(personId),
-    enabled: Boolean(personId) && isAdmin,
-  })
 
   const jobCodesQuery = useQuery({
     queryKey: ['codes', 'JOB', 'detail'],
@@ -347,22 +335,6 @@ export function PeopleDetailPage() {
     })
     setExpertiseOpen(true)
   }
-
-  const revisionColumns: ColumnsType<RevisionItem> = [
-    { title: 'Revision', dataIndex: 'revision_no', width: 100, render: (v) => `v${v}` },
-    { title: 'Source', dataIndex: 'source_type', width: 140 },
-    {
-      title: '작업자',
-      dataIndex: 'created_by_name',
-      width: 140,
-      render: (v?: string | null) => v || '—',
-    },
-    {
-      title: '생성일',
-      dataIndex: 'created_at',
-      render: (v: string) => new Date(v).toLocaleString(),
-    },
-  ]
 
   return (
     <div>
@@ -804,22 +776,7 @@ export function PeopleDetailPage() {
                 {
                   key: 'revisions',
                   label: '변경이력',
-                  children: (
-                    <Table
-                      rowKey={(r) => String(r.revision_no)}
-                      loading={revisionsQuery.isLoading}
-                      columns={revisionColumns}
-                      dataSource={revisionsQuery.data?.data ?? []}
-                      pagination={false}
-                      onRow={(row) => ({
-                        onClick: () => {
-                          setSelectedRevision(row)
-                          setRevisionOpen(true)
-                        },
-                        style: { cursor: 'pointer' },
-                      })}
-                    />
-                  ),
+                  children: <RevisionsTab key={personId} personId={personId} />,
                 },
               ]
             : []),
@@ -1058,24 +1015,6 @@ export function PeopleDetailPage() {
         </Form>
       </Modal>
 
-      <Drawer
-        title={selectedRevision ? `Revision v${selectedRevision.revision_no}` : 'Revision'}
-        open={revisionOpen}
-        onClose={() => setRevisionOpen(false)}
-        width={560}
-      >
-        {selectedRevision ? (
-          <>
-            <Typography.Paragraph>
-              {selectedRevision.source_type} · {selectedRevision.created_by_name || '—'} ·{' '}
-              {new Date(selectedRevision.created_at).toLocaleString()}
-            </Typography.Paragraph>
-            <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
-              {JSON.stringify(selectedRevision.snapshot, null, 2)}
-            </pre>
-          </>
-        ) : null}
-      </Drawer>
     </div>
   )
 }
