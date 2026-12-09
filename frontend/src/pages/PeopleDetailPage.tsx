@@ -49,6 +49,7 @@ import {
   profileFreshnessTagColor,
 } from '@/pages/people/profileFreshness'
 import { TargetEvidenceButton } from '@/pages/people/TargetEvidenceButton'
+import { isPeopleListOrigin } from '@/pages/people/peopleListState'
 
 type CodeOption = { value: string; label: string }
 
@@ -106,6 +107,7 @@ export function PeopleDetailPage() {
   const queryClient = useQueryClient()
   const { data: me } = useAuthMe()
   const isAdmin = me?.role === 'ADMIN'
+  const fromPeopleList = isPeopleListOrigin(location.state, me)
 
   const [profileOpen, setProfileOpen] = useState(false)
   const [jobsOpen, setJobsOpen] = useState(false)
@@ -340,7 +342,7 @@ export function PeopleDetailPage() {
     <div>
       <Button
         type="link"
-        onClick={() => (fromSearch ? navigate(-1) : navigate('/people'))}
+        onClick={() => (fromSearch || fromPeopleList ? navigate(-1) : navigate('/people'))}
         style={{ paddingLeft: 0 }}
       >
         {fromSearch ? '← 검색결과' : '← 목록'}
