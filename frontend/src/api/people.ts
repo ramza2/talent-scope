@@ -130,6 +130,11 @@ export type RevisionItem = {
   snapshot: Record<string, unknown>
 }
 
+export type RevisionComparison = {
+  current: RevisionItem
+  previous: RevisionItem | null
+}
+
 export function listPeople(filters: PeopleFilters = {}) {
   const params = new URLSearchParams()
   if (filters.q) params.set('q', filters.q)
@@ -194,6 +199,12 @@ export function replacePersonExpertise(personId: string, body: Record<string, un
 export function listPersonRevisions(personId: string, page = 1, pageSize = 20) {
   return apiFetch<{ data: RevisionItem[]; meta: PageMeta }>(
     `/people/${personId}/revisions?page=${page}&page_size=${pageSize}`,
+  )
+}
+
+export function getPersonRevisionComparison(personId: string, revisionNo: number) {
+  return apiFetch<{ data: RevisionComparison }>(
+    `/people/${personId}/revisions/${revisionNo}/comparison`,
   )
 }
 
