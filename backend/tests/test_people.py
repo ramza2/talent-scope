@@ -158,6 +158,141 @@ def test_people_list_permissions(client: TestClient, db_session) -> None:
         _cleanup_user(db_session, admin.id)
 
 
+def test_people_name_sort_uses_explicit_korean_collation() -> None:
+    """Verify the SQL contract even on a database whose default order happens to agree."""
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.modules.people.repository import PeopleRepository
+
+    db = MagicMock()
+    db.execute.return_value.scalar_one.return_value = 0
+    db.execute.return_value.all.return_value = []
+    repo = PeopleRepository(db)
+
+    for sort, expected in (
+        (
+            "name_asc",
+            'person_profile.name COLLATE "ko-KR-x-icu" ASC, '
+            "person.updated_at DESC, person.id ASC",
+        ),
+        ("updated_asc", "person.updated_at ASC"),
+        ("updated_desc", "person.updated_at DESC"),
+    ):
+        db.reset_mock()
+        assert repo.list_people(
+            q=None,
+            status=None,
+            job_codes=None,
+            grade=None,
+            tech_codes=None,
+            exp_codes=None,
+            affiliation=None,
+            analysis_status=None,
+            sort=sort,
+            page=2,
+            page_size=10,
+            include_deleted=False,
+            is_admin=True,
+        ) == ([], 0)
+        assert db.execute.call_count == 2
+        stmt = db.execute.call_args_list[1].args[0]
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        assert sql.split("ORDER BY ", 1)[1].split(" LIMIT", 1)[0].strip() == expected
+        assert compiled.params["param_1"] == 10
+        assert compiled.params["param_2"] == 10
+
+
+def test_people_name_sort_korean_and_pagination(client: TestClient, db_session) -> None:
+    """Exercise Korean/Latin names and exact ties through the authenticated list API."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.db.models.person import Person, PersonProfile
+
+    suffix = uuid.uuid4().hex[:8]
+    affiliation = f"sorttest_{suffix}"
+    admin = _create_user(db_session, login_id=f"a_{suffix}", password="Secret123!", role="ADMIN")
+    person_ids = []
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    tie_ids = sorted([uuid.uuid4(), uuid.uuid4()])
+    # Deliberately insert in a different order than the expected result.
+    fixtures = [
+        (uuid.uuid4(), "Alpha", 6, affiliation, "ACTIVE"),
+        (tie_ids[1], "가가", 2, affiliation, "ACTIVE"),
+        (uuid.uuid4(), "한가", 5, affiliation, "ACTIVE"),
+        (uuid.uuid4(), "가가", 1, affiliation, "ACTIVE"),
+        (uuid.uuid4(), "나가", 4, affiliation, "ACTIVE"),
+        (tie_ids[0], "가가", 2, affiliation, "ACTIVE"),
+        (uuid.uuid4(), "김가", 3, affiliation, "ACTIVE"),
+        (uuid.uuid4(), "가나", 7, affiliation, "DELETED"),
+        (uuid.uuid4(), "가다", 8, f"outside_{suffix}", "ACTIVE"),
+    ]
+    try:
+        for person_id, name, offset, company, status in fixtures:
+            when = stamp + timedelta(days=offset)
+            db_session.add(Person(
+                id=person_id,
+                status=status,
+                updated_at=when,
+                deleted_at=when if status == "DELETED" else None,
+            ))
+            person_ids.append(person_id)
+        db_session.flush()
+        for person_id, name, _, company, _ in fixtures:
+            db_session.add(PersonProfile(
+                person_id=person_id, name=name, affiliation_company=company,
+            ))
+        db_session.commit()
+
+        assert client.get("/api/v1/people", params={"sort": "name_asc"}).status_code == 401
+        _login(client, admin.login_id)
+
+        def fetch(sort, page=1, size=100):
+            response = client.get("/api/v1/people", params={
+                "affiliation": affiliation,
+                "sort": sort,
+                "page": page,
+                "page_size": size,
+            })
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["meta"]["total"] == 7
+            assert payload["meta"]["page"] == page
+            assert payload["meta"]["page_size"] == size
+            return payload["data"]
+
+        expected_ids = [str(i) for i in (
+            tie_ids[0], tie_ids[1], fixtures[3][0], fixtures[6][0],
+            fixtures[4][0], fixtures[2][0], fixtures[0][0],
+        )]
+        full = fetch("name_asc")
+        assert [r["name"] for r in full] == [
+            "가가", "가가", "가가", "김가", "나가", "한가", "Alpha",
+        ]
+        assert [r["id"] for r in full] == expected_ids
+        for size in (1, 2, 3):
+            paged = [
+                r["id"]
+                for page in range(1, (7 + size - 1) // size + 1)
+                for r in fetch("name_asc", page, size)
+            ]
+            assert paged == expected_ids
+        assert fetch("name_asc", 8, 1) == []
+
+        for sort, reverse in (("updated_asc", False), ("updated_desc", True)):
+            rows = fetch(sort)
+            assert {r["id"] for r in rows} == set(expected_ids)
+            timestamps = [r["updated_at"] for r in rows]
+            assert timestamps == sorted(timestamps, reverse=reverse)
+    finally:
+        db_session.rollback()
+        for person_id in person_ids:
+            _cleanup_person(db_session, person_id)
+        _cleanup_user(db_session, admin.id)
+
+
 def test_create_profile_sets_revision_and_index_job(client: TestClient, db_session) -> None:
     from app.db.models.revision import AuditLog, ProfileRevision
     from app.db.models.search import SearchIndexJob
