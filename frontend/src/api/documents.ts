@@ -1,4 +1,5 @@
 import { apiFetch, ApiError } from '@/api/client'
+import { runDocumentVersionUpload, type VersionTarget } from './documentVersionUpload'
 
 export type IdentityInfo = {
   name?: string | null
@@ -261,6 +262,17 @@ export function getDocument(documentId: string) {
   return apiFetch<{ data: DocumentListItem & { person_id: string; sha256: string } }>(
     `/documents/${documentId}`,
   )
+}
+
+/** Append one file to the explicitly selected existing document group. */
+export function promoteDocumentVersion(target: VersionTarget, file: File, isCurrent: () => boolean) {
+  return runDocumentVersionUpload(target, file, isCurrent, {
+    getDocument,
+    createSession: createUploadSession,
+    uploadFiles: uploadSessionFiles,
+    resolveSession: resolveUploadSession,
+    cancelSession: cancelUploadSession,
+  })
 }
 
 export function deleteDocument(documentId: string) {

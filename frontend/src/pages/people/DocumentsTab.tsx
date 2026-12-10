@@ -32,9 +32,11 @@ import {
   formatFileSize,
   listPersonDocuments,
   promoteExistingPersonDocuments,
+  promoteDocumentVersion,
   restoreDocument,
   type DocumentListItem,
 } from '@/api/documents'
+import { VersionUploadUncertainError, VersionUploadValidationError, matchesVersionTarget, type VersionTarget } from '@/api/documentVersionUpload'
 import {
   DOCUMENT_PAGE_SIZES, DOCUMENT_STATUS_OPTIONS, documentStatusLabel,
   createDocumentListFilters, changeDocumentFilters, changeDocumentPage,
@@ -137,6 +139,11 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [listFilters, setListFilters] = useState(createDocumentListFilters)
   const [historyGroupId, setHistoryGroupId] = useState<string | null>(null)
+  const [versionTarget, setVersionTarget] = useState<DocumentListItem | null>(null)
+  const [versionFiles, setVersionFiles] = useState<UploadFile[]>([])
+  const [blockedVersionGroups, setBlockedVersionGroups] = useState<string[]>([])
+  const versionBusy = useRef(false)
+  const [versionError, setVersionError] = useState<string | null>(null)
   const downloadInFlight = useRef(new Set<string>())
   const [downloadingIds, setDownloadingIds] = useState<string[]>([])
   const [previousSelectionScope, setPreviousSelectionScope] = useState('')
@@ -338,7 +345,93 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       message.error(apiErrorMessage(error, 'AI 상세 분석 시작에 실패했습니다.')),
   })
 
+  const currentAdmin = () => {
+    const actor = queryClient.getQueryState<{ id: string; role: string } | null>(['auth', 'me'])
+    return mounted.current && isAdmin && Boolean(viewerId) &&
+      actor?.status === 'success' && actor.data?.id === viewerId && actor.data?.role === 'ADMIN'
+  }
+
+  const resetVersionModal = () => {
+    setVersionTarget(null)
+    setVersionFiles([])
+    setVersionError(null)
+  }
+
+  const versionMutation = useMutation({
+    retry: false,
+    mutationFn: ({ target, file }: { target: VersionTarget; file: File }) =>
+      promoteDocumentVersion(target, file, currentAdmin),
+    onSuccess: async (result) => {
+      const reused = (result.data.reused_document_ids ?? []).length > 0
+      if (currentAdmin()) {
+        message.success(reused
+          ? '동일한 기존 버전을 재사용했습니다. 새 버전 생성 및 문서 처리는 수행하지 않습니다.'
+          : '새 버전을 등록했습니다. 기존 원본은 보존되며 문서 처리 후 기존 자동 분석 절차가 진행됩니다.')
+        resetVersionModal()
+        setSelectedKeys([])
+        setShowDeleted(false)
+        setListFilters((current) => resetDocumentFilters(current))
+      }
+      // A successful resolve is already committed. A subsequent refresh
+      // failure must not turn it into a retryable upload failure.
+      try {
+        await invalidateLocal()
+        await queryClient.invalidateQueries({ queryKey: ['analyses', { person_id: personId }] })
+      } catch {
+        if (currentAdmin()) message.warning('등록은 완료됐지만 목록 갱신에 실패했습니다. 새로고침해 주세요.')
+      }
+    },
+    onError: (error, variables) => {
+      if (!mounted.current) return
+      if (error instanceof VersionUploadUncertainError) {
+        setBlockedVersionGroups((prev) => [...new Set([...prev, variables.target.groupId])])
+      }
+      if (error instanceof VersionUploadUncertainError || error instanceof VersionUploadValidationError) {
+        void queryClient.invalidateQueries({ queryKey: ['people', personId, 'documents'] })
+      }
+      setVersionError(error instanceof VersionUploadUncertainError || error instanceof VersionUploadValidationError
+        ? error.message : apiErrorMessage(error, '새 버전 등록에 실패했습니다.'))
+    },
+  })
+
   const allDocs = viewerId && docsQuery.isSuccess ? docsQuery.data.data : []
+  const toVersionTarget = (row: DocumentListItem): VersionTarget => ({
+    personId, documentId: row.document_id, groupId: row.document_group_id,
+    typeCode: row.document_type_code, versionNo: row.version_no,
+  })
+  const canOpenVersion = (row: DocumentListItem) =>
+    isAdmin && Boolean(viewerId) && row.is_latest && !row.deleted_at &&
+    !blockedVersionGroups.includes(row.document_group_id) && docsQuery.isSuccess &&
+    !docsQuery.isFetching && !uploadOpen && !uploadMutation.isPending &&
+    !versionMutation.isPending
+  const openVersion = (row: DocumentListItem) => {
+    if (!canOpenVersion(row) || versionBusy.current || !currentAdmin()) return
+    setHistoryGroupId(null)
+    setVersionFiles([])
+    setVersionError(null)
+    setVersionTarget(row)
+  }
+  const currentVersionTarget = versionTarget ? toVersionTarget(versionTarget) : null
+  const targetStillListed = currentVersionTarget != null && allDocs.some((row) =>
+    matchesVersionTarget(currentVersionTarget, { ...row, person_id: personId }))
+  const versionFile = versionFiles.length === 1 ? versionFiles[0].originFileObj : undefined
+  const canRegisterVersion = isAdmin && Boolean(viewerId) && Boolean(currentVersionTarget) &&
+    targetStillListed && Boolean(versionFile && versionFile.size > 0) &&
+    !docsQuery.isFetching && !uploadOpen && !uploadMutation.isPending &&
+    !versionMutation.isPending && !blockedVersionGroups.includes(currentVersionTarget?.groupId ?? '')
+  const submitVersion = async () => {
+    if (!canRegisterVersion || !currentVersionTarget || !versionFile ||
+        versionBusy.current || !currentAdmin()) return
+    versionBusy.current = true
+    setVersionError(null)
+    try {
+      await versionMutation.mutateAsync({ target: currentVersionTarget, file: versionFile })
+    } catch {
+      // The mutation's onError owns feedback; never retry automatically.
+    } finally {
+      versionBusy.current = false
+    }
+  }
   const documentPage = getDocumentPage(allDocs, listFilters, includeDeleted)
   const inventory = getDocumentInventory(allDocs, includeDeleted)
   const historyRows = getDocumentHistory(allDocs, historyGroupId, includeDeleted)
@@ -370,7 +463,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const canStartAnalysis = isAdmin && visibleSelectedKeys.length > 0 &&
     docsQuery.isSuccess && !docsQuery.isFetching &&
     analysesQuery.isSuccess && !analysesQuery.isFetching &&
-    !hasActiveAnalysis && !analysisMutation.isPending
+    !hasActiveAnalysis && !analysisMutation.isPending && !versionTarget && !versionMutation.isPending
 
   const startAnalysis = () => {
     if (!canStartAnalysis) return
@@ -535,12 +628,16 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     {
       title: '작업',
       key: 'actions',
-      width: 250,
+      width: 320,
       render: (_, row) => {
         const deleted = Boolean(row.deleted_at)
         return (
           <Space size="small" wrap>
             {renderFileActions(row)}
+            {isAdmin && !deleted && row.is_latest ? (
+              <Button type="link" size="small" disabled={!canOpenVersion(row)}
+                onClick={() => openVersion(row)}>새 버전 등록</Button>
+            ) : null}
             {isAdmin && !deleted ? (
               <Button
                 type="link"
@@ -626,7 +723,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
             </Tooltip>
           ) : null}
           {isAdmin ? (
-            <Button type="primary" onClick={() => setUploadOpen(true)}>
+            <Button type="primary" disabled={Boolean(versionTarget) || versionMutation.isPending} onClick={() => setUploadOpen(true)}>
               문서 추가
             </Button>
           ) : null}
@@ -683,6 +780,10 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
         <Button loading={docsQuery.isFetching} onClick={() => void docsQuery.refetch()} disabled={!viewerId}>새로고침</Button>
       </Space>
 
+      {blockedVersionGroups.length > 0 ? (
+        <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+          message="등록 결과가 불확실한 문서 그룹은 중복 등록 방지를 위해 잠겼습니다. 목록에서 버전 및 처리 상태를 확인한 뒤 화면을 새로고침해 주세요." />
+      ) : null}
       {!viewerId ? (
         <Alert type="warning" showIcon message="문서 조회 권한을 확인할 수 없습니다." />
       ) : docsQuery.isError ? (
@@ -717,7 +818,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
             columns={columns}
             dataSource={documentPage.rows}
             pagination={false}
-            scroll={{ x: 1150 }}
+            scroll={{ x: 1220 }}
             locale={{ emptyText: allDocs.length ? '조회 조건에 맞는 문서가 없습니다.' : '등록된 문서가 없습니다.' }}
             rowSelection={
               isAdmin
@@ -766,7 +867,17 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
         ) : (
           <>
             {historyRows[0] ? (
-              <Typography.Title level={5}>{historyRows[0].title}</Typography.Title>
+              <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Title level={5}>{historyRows[0].title}</Typography.Title>
+                {isAdmin && historyRows.some((row) => row.is_latest && !row.deleted_at) ? (
+                  <Button type="primary"
+                    disabled={!historyRows.some((row) => canOpenVersion(row))}
+                    onClick={() => {
+                      const row = historyRows.find((item) => canOpenVersion(item))
+                      if (row) openVersion(row)
+                    }}>새 버전 등록</Button>
+                ) : null}
+              </Space>
             ) : null}
             <Typography.Paragraph type="secondary">
               같은 문서 그룹의 버전 {historyRows.length}건입니다. 삭제·복원 또는 AI 분석은 문서 목록에서 수행합니다.
@@ -808,6 +919,52 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       </Drawer>
 
       <Modal
+        title="새 버전 등록"
+        open={Boolean(versionTarget)}
+        onCancel={() => { if (!versionBusy.current) resetVersionModal() }}
+        onOk={() => void submitVersion()}
+        confirmLoading={versionMutation.isPending}
+        okText="새 버전 등록"
+        cancelText="취소"
+        okButtonProps={{ disabled: !canRegisterVersion }}
+        cancelButtonProps={{ disabled: versionMutation.isPending }}
+        closable={!versionMutation.isPending}
+        keyboard={!versionMutation.isPending}
+        maskClosable={false}
+        destroyOnHidden
+        width={600}
+      >
+        {versionTarget ? (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert type="info" showIcon
+              message="기존 문서에 새 버전을 추가합니다. 기존 원본은 덮어쓰지 않습니다."
+              description="문서 종류와 그룹은 변경되지 않습니다. 버전 번호는 서버에서 결정하며, 동일한 기존 READY 파일은 재사용될 수 있습니다. 새로 등록된 파일은 기존 자동 처리·AI 분석 절차를 따릅니다." />
+            <Typography.Text strong>{versionTarget.title}</Typography.Text>
+            <Typography.Text type="secondary">
+              {versionTarget.document_type_name || versionTarget.document_type_code} · 현재 최신 v{versionTarget.version_no} · {versionTarget.original_filename}
+            </Typography.Text>
+            <Upload
+              maxCount={1}
+              multiple={false}
+              beforeUpload={() => false}
+              disabled={versionMutation.isPending || blockedVersionGroups.includes(versionTarget.document_group_id)}
+              fileList={versionFiles}
+              onChange={({ fileList: next }) => {
+                if (versionBusy.current) return
+                setVersionFiles(next.slice(-1))
+                setVersionError(null)
+              }}
+            >
+              <Button>새 버전 파일 선택</Button>
+            </Upload>
+            {versionFile && versionFile.size <= 0 ? <Typography.Text type="danger">빈 파일은 등록할 수 없습니다.</Typography.Text> : null}
+            {!targetStillListed && !docsQuery.isFetching ? <Alert type="warning" showIcon message="최신 문서 상태가 변경되었습니다. 닫은 뒤 목록에서 다시 선택해 주세요." /> : null}
+            {versionError ? <Alert type="error" showIcon message={versionError} /> : null}
+          </Space>
+        ) : null}
+      </Modal>
+
+      <Modal
         title="문서 추가"
         open={uploadOpen}
         onCancel={resetUploadModal}
@@ -819,8 +976,8 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
         width={640}
       >
         <Typography.Paragraph type="secondary">
-          각 파일은 새 문서 그룹(version 1)으로 승격됩니다. 버전 추가는 API의 NEW_VERSION으로
-          처리합니다. 파일마다 문서 종류를 지정한 뒤 한 번에 등록합니다.
+          각 파일은 별도 문서 그룹(v1)으로 등록됩니다. 기존 문서를 갱신하려면 해당 문서의
+          새 버전 등록을 이용하세요. 파일마다 문서 종류를 지정한 뒤 한 번에 등록합니다.
         </Typography.Paragraph>
         <Upload
           multiple
