@@ -1,5 +1,6 @@
 import { apiFetch, ApiError } from '@/api/client'
 import { runDocumentVersionUpload, type VersionTarget } from './documentVersionUpload'
+import { DocumentUploadInputError, DocumentUploadUncertainError, documentFileIssue, summarizeRegistration, type UploadProgress } from './documentUploadFeedback'
 
 export type IdentityInfo = {
   name?: string | null
@@ -211,26 +212,50 @@ export async function promoteExistingPersonDocuments(opts: {
   personId: string
   items: PromoteExistingPersonDocumentItem[]
   mode?: 'NEW_GROUP'
+  isCurrent?: () => boolean
+  onProgress?: (progress: UploadProgress) => void
 }) {
-  const session = await createUploadSession(opts.personId)
+  const requireCurrent = () => {
+    if (opts.isCurrent && !opts.isCurrent()) throw new DocumentUploadInputError('조회 대상 또는 권한이 변경되었습니다.')
+  }
+  requireCurrent()
+  if (!opts.personId || !opts.items.length || opts.items.some((item) =>
+    documentFileIssue(item.file) || !item.documentTypeCode)) {
+    throw new DocumentUploadInputError('파일 및 문서 종류를 확인해 주세요.')
+  }
+  opts.onProgress?.({ stage: 'session' })
+  const session = await createUploadSession(opts.personId).catch(() => {
+    throw new DocumentUploadUncertainError('업로드 세션 생성 결과를 확인하지 못했습니다. 목록을 확인해 주세요.')
+  })
   const sessionId = session.data.id
+  if (!sessionId) throw new DocumentUploadUncertainError('업로드 세션 ID를 확인하지 못했습니다.')
   try {
+    requireCurrent()
     const files = opts.items.map((item) => item.file)
+    opts.onProgress?.({ stage: 'files' })
     const uploaded = await uploadSessionFiles(sessionId, files)
+    requireCurrent()
     if (uploaded.data.length !== opts.items.length) {
-      throw new Error(
-        '업로드된 파일 수가 선택한 파일 수와 일치하지 않습니다.',
-      )
+      throw new DocumentUploadInputError('업로드된 파일 수가 선택한 파일 수와 일치하지 않습니다.')
+    }
+    if (uploaded.data.some((file) => !file.temp_file_id ||
+      !['VALID', 'DUPLICATE'].includes(file.validation_status)) ||
+      new Set(uploaded.data.map((file) => file.temp_file_id)).size !== uploaded.data.length) {
+      throw new DocumentUploadInputError('서버 파일 검증 결과를 확인해 주세요.')
     }
     // Index/order mapping only — never match by filename.
     for (let i = 0; i < uploaded.data.length; i += 1) {
+      requireCurrent()
+      opts.onProgress?.({ stage: 'types', completed: i, total: uploaded.data.length })
       await patchTempFile(
         sessionId,
         uploaded.data[i].temp_file_id,
         opts.items[i].documentTypeCode,
       )
     }
-    return resolveUploadSession(sessionId, {
+    requireCurrent()
+    opts.onProgress?.({ stage: 'resolve' })
+    const result = await resolveUploadSession(sessionId, {
       mode: 'LINK_EXISTING',
       person_id: opts.personId,
       document_resolution: uploaded.data.map((file, i) => ({
@@ -240,11 +265,16 @@ export async function promoteExistingPersonDocuments(opts: {
         title: opts.items[i].title ?? file.original_filename,
       })),
     })
+    return { ...result, registrationSummary: summarizeRegistration(result.data, opts.personId, sessionId, opts.items.length) }
   } catch (error) {
+    if (opts.isCurrent && !opts.isCurrent()) {
+      throw new DocumentUploadUncertainError('권한 또는 화면이 변경되었습니다. 등록 결과와 임시 세션을 확인해 주세요.')
+    }
     try {
+      opts.onProgress?.({ stage: 'cleanup' })
       await cancelUploadSession(sessionId)
     } catch {
-      /* best-effort cleanup */
+      throw new DocumentUploadUncertainError('등록 또는 임시 세션 정리 결과를 확인할 수 없습니다. 중복 등록하지 말고 목록을 확인해 주세요.')
     }
     throw error
   }
@@ -265,14 +295,20 @@ export function getDocument(documentId: string) {
 }
 
 /** Append one file to the explicitly selected existing document group. */
-export function promoteDocumentVersion(target: VersionTarget, file: File, isCurrent: () => boolean) {
-  return runDocumentVersionUpload(target, file, isCurrent, {
-    getDocument,
-    createSession: createUploadSession,
-    uploadFiles: uploadSessionFiles,
-    resolveSession: resolveUploadSession,
-    cancelSession: cancelUploadSession,
+export async function promoteDocumentVersion(
+  target: VersionTarget, file: File, isCurrent: () => boolean,
+  onProgress?: (progress: UploadProgress) => void,
+) {
+  const issue = documentFileIssue(file)
+  if (issue) throw new DocumentUploadInputError(issue)
+  const result = await runDocumentVersionUpload(target, file, isCurrent, {
+    getDocument: (id) => { onProgress?.({ stage: 'target' }); return getDocument(id) },
+    createSession: (personId) => { onProgress?.({ stage: 'session' }); return createUploadSession(personId) },
+    uploadFiles: (id, files) => { onProgress?.({ stage: 'files' }); return uploadSessionFiles(id, files) },
+    resolveSession: (id, body) => { onProgress?.({ stage: 'resolve' }); return resolveUploadSession(id, body) },
+    cancelSession: (id) => { onProgress?.({ stage: 'cleanup' }); return cancelUploadSession(id) },
   })
+  return { ...result, registrationSummary: summarizeRegistration(result.data, target.personId, result.data.upload_session_id, 1) }
 }
 
 export function deleteDocument(documentId: string) {

@@ -37,6 +37,7 @@ import {
   type DocumentListItem,
 } from '@/api/documents'
 import { VersionUploadUncertainError, VersionUploadValidationError, matchesVersionTarget, type VersionTarget } from '@/api/documentVersionUpload'
+import { DOCUMENT_UPLOAD_ACCEPT, DocumentUploadInputError, DocumentUploadUncertainError, countDocumentProcessing, documentFileIssue, uploadProgressLabel, type RegistrationSummary, type UploadProgress } from '@/api/documentUploadFeedback'
 import {
   DOCUMENT_PAGE_SIZES, DOCUMENT_STATUS_OPTIONS, documentStatusLabel,
   createDocumentListFilters, changeDocumentFilters, changeDocumentPage,
@@ -131,6 +132,12 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [uploadOpen, setUploadOpen] = useState(false)
+  const uploadBusy = useRef(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadBlocked, setUploadBlocked] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
+  const [versionProgress, setVersionProgress] = useState<UploadProgress | null>(null)
+  const [lastRegistration, setLastRegistration] = useState<RegistrationSummary | null>(null)
   const [fileList, setFileList] = useState<UploadFile[]>([])
   const [fileDocTypes, setFileDocTypes] = useState<Record<string, FileDocTypeState>>(
     {},
@@ -206,7 +213,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const docTypesQuery = useQuery({
     queryKey: ['codes', 'DOC_TYPE', 'active'],
     queryFn: () => listCodes({ type: 'DOC_TYPE', active: true }),
-    enabled: uploadOpen,
+    enabled: uploadOpen && isAdmin && Boolean(viewerId),
   })
 
   const docTypeOptions = useMemo(
@@ -233,19 +240,23 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
 
   const filesMissingDocType = useMemo(
     () =>
-      fileList.filter((file) => !fileDocTypes[file.uid]?.documentTypeCode),
-    [fileList, fileDocTypes],
+      fileList.filter((file) => !activeDocTypeCodes.has(fileDocTypes[file.uid]?.documentTypeCode ?? '')),
+    [fileList, fileDocTypes, activeDocTypeCodes],
   )
 
+  const fileIssues = fileList.filter((file) => documentFileIssue(file.originFileObj))
   const canUpload =
-    fileList.length > 0 &&
+    isAdmin && Boolean(viewerId) && !uploadBlocked &&
+    fileList.length > 0 && fileIssues.length === 0 &&
     filesMissingDocType.length === 0 &&
-    !docTypesQuery.isLoading
+    docTypesQuery.isSuccess && !docTypesQuery.isFetching
 
   const resetUploadModal = () => {
     setUploadOpen(false)
     setFileList([])
     setFileDocTypes({})
+    setUploadError(null)
+    setUploadProgress(null)
   }
 
   const invalidateLocal = async () => {
@@ -254,7 +265,9 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   }
 
   const uploadMutation = useMutation({
+    retry: false,
     mutationFn: async () => {
+      if (!currentAdmin() || !canUpload) throw new DocumentUploadInputError('파일과 문서 종류 또는 조회 권한을 다시 확인해 주세요.')
       if (fileList.length === 0) throw new Error('업로드할 파일을 선택하세요.')
       if (filesMissingDocType.length > 0) {
         const names = filesMissingDocType
@@ -280,30 +293,51 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
         personId,
         items,
         mode: 'NEW_GROUP',
+        isCurrent: currentAdmin,
+        onProgress: (progress) => { if (mounted.current) setUploadProgress(progress) },
       })
     },
     onSuccess: async (result) => {
-      const reused = result.data.reused_document_ids ?? []
-      const all = result.data.document_ids ?? []
-      const newCount = all.length - reused.length
-      if (reused.length > 0 && newCount <= 0) {
-        message.success(
-          `동일한 기존 문서 ${reused.length}건을 재사용했습니다. 중복 저장 및 문서 처리는 수행하지 않습니다.`,
-        )
-      } else if (reused.length > 0) {
-        message.success(
-          `문서를 등록했습니다. 동일 파일 ${reused.length}건은 기존 문서를 재사용했습니다.`,
-        )
-      } else {
-        message.success(
-          '문서를 업로드했습니다. 문서 처리 완료 후 AI 상세 분석이 자동으로 시작됩니다.',
-        )
+      if (currentAdmin()) {
+        const summary = result.registrationSummary
+        setLastRegistration(summary)
+        message.success(`문서 등록 완료 · 신규 ${summary.newCount}건 · 재사용 ${summary.reusedCount}건`)
+        resetUploadModal()
+        setSelectedKeys([])
+        setShowDeleted(false)
+        setListFilters(resetDocumentFilters)
       }
-      resetUploadModal()
-      await invalidateLocal()
+      try {
+        await invalidateLocal()
+        await queryClient.invalidateQueries({ queryKey: ['analyses', { person_id: personId }] })
+      } catch {
+        if (currentAdmin()) message.warning('등록은 완료됐지만 목록 갱신에 실패했습니다. 새로고침해 주세요.')
+      }
     },
-    onError: (error) => message.error(apiErrorMessage(error, '문서 업로드에 실패했습니다.')),
+    onError: (error) => {
+      if (!mounted.current) return
+      if (error instanceof DocumentUploadUncertainError) {
+        setUploadBlocked(true)
+        void queryClient.invalidateQueries({ queryKey: ['people', personId, 'documents'] })
+      }
+      setUploadError(error instanceof DocumentUploadUncertainError || error instanceof DocumentUploadInputError
+        ? error.message : apiErrorMessage(error, '문서 업로드에 실패했습니다.'))
+    },
+    onSettled: () => { if (mounted.current) setUploadProgress(null) },
   })
+
+  const submitUpload = async () => {
+    if (!canUpload || uploadBusy.current || uploadMutation.isPending || !currentAdmin()) return
+    uploadBusy.current = true
+    setUploadError(null)
+    try {
+      await uploadMutation.mutateAsync()
+    } catch {
+      // Inline mutation feedback; never retry automatically.
+    } finally {
+      uploadBusy.current = false
+    }
+  }
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteDocument(id),
@@ -355,15 +389,17 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     setVersionTarget(null)
     setVersionFiles([])
     setVersionError(null)
+    setVersionProgress(null)
   }
 
   const versionMutation = useMutation({
     retry: false,
     mutationFn: ({ target, file }: { target: VersionTarget; file: File }) =>
-      promoteDocumentVersion(target, file, currentAdmin),
+      promoteDocumentVersion(target, file, currentAdmin, (progress) => { if (mounted.current) setVersionProgress(progress) }),
     onSuccess: async (result) => {
       const reused = (result.data.reused_document_ids ?? []).length > 0
       if (currentAdmin()) {
+        setLastRegistration(result.registrationSummary)
         message.success(reused
           ? '동일한 기존 버전을 재사용했습니다. 새 버전 생성 및 문서 처리는 수행하지 않습니다.'
           : '새 버전을 등록했습니다. 기존 원본은 보존되며 문서 처리 후 기존 자동 분석 절차가 진행됩니다.')
@@ -383,15 +419,18 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     },
     onError: (error, variables) => {
       if (!mounted.current) return
-      if (error instanceof VersionUploadUncertainError) {
+      const uncertain = error instanceof VersionUploadUncertainError || error instanceof DocumentUploadUncertainError
+      if (uncertain) {
         setBlockedVersionGroups((prev) => [...new Set([...prev, variables.target.groupId])])
       }
-      if (error instanceof VersionUploadUncertainError || error instanceof VersionUploadValidationError) {
+      if (uncertain || error instanceof VersionUploadValidationError) {
         void queryClient.invalidateQueries({ queryKey: ['people', personId, 'documents'] })
       }
-      setVersionError(error instanceof VersionUploadUncertainError || error instanceof VersionUploadValidationError
+      setVersionError(error instanceof VersionUploadUncertainError || error instanceof VersionUploadValidationError ||
+        error instanceof DocumentUploadUncertainError || error instanceof DocumentUploadInputError
         ? error.message : apiErrorMessage(error, '새 버전 등록에 실패했습니다.'))
     },
+    onSettled: () => { if (mounted.current) setVersionProgress(null) },
   })
 
   const allDocs = viewerId && docsQuery.isSuccess ? docsQuery.data.data : []
@@ -403,7 +442,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     isAdmin && Boolean(viewerId) && row.is_latest && !row.deleted_at &&
     !blockedVersionGroups.includes(row.document_group_id) && docsQuery.isSuccess &&
     !docsQuery.isFetching && !uploadOpen && !uploadMutation.isPending &&
-    !versionMutation.isPending
+    !uploadBlocked && !versionMutation.isPending
   const openVersion = (row: DocumentListItem) => {
     if (!canOpenVersion(row) || versionBusy.current || !currentAdmin()) return
     setHistoryGroupId(null)
@@ -416,7 +455,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     matchesVersionTarget(currentVersionTarget, { ...row, person_id: personId }))
   const versionFile = versionFiles.length === 1 ? versionFiles[0].originFileObj : undefined
   const canRegisterVersion = isAdmin && Boolean(viewerId) && Boolean(currentVersionTarget) &&
-    targetStillListed && Boolean(versionFile && versionFile.size > 0) &&
+    targetStillListed && !documentFileIssue(versionFile) &&
     !docsQuery.isFetching && !uploadOpen && !uploadMutation.isPending &&
     !versionMutation.isPending && !blockedVersionGroups.includes(currentVersionTarget?.groupId ?? '')
   const submitVersion = async () => {
@@ -434,6 +473,9 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   }
   const documentPage = getDocumentPage(allDocs, listFilters, includeDeleted)
   const inventory = getDocumentInventory(allDocs, includeDeleted)
+  const processing = countDocumentProcessing(allDocs)
+  const recentProcessing = lastRegistration && docsQuery.isSuccess
+    ? countDocumentProcessing(allDocs, lastRegistration.documentIds) : null
   const historyRows = getDocumentHistory(allDocs, historyGroupId, includeDeleted)
   if (docsQuery.isSuccess && documentPage.page !== listFilters.page) {
     setListFilters((current) => ({ ...current, page: documentPage.page }))
@@ -463,7 +505,8 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const canStartAnalysis = isAdmin && visibleSelectedKeys.length > 0 &&
     docsQuery.isSuccess && !docsQuery.isFetching &&
     analysesQuery.isSuccess && !analysesQuery.isFetching &&
-    !hasActiveAnalysis && !analysisMutation.isPending && !versionTarget && !versionMutation.isPending
+    !hasActiveAnalysis && !analysisMutation.isPending && !versionTarget && !versionMutation.isPending &&
+    !uploadOpen && !uploadMutation.isPending && !uploadBlocked && blockedVersionGroups.length === 0
 
   const startAnalysis = () => {
     if (!canStartAnalysis) return
@@ -723,7 +766,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
             </Tooltip>
           ) : null}
           {isAdmin ? (
-            <Button type="primary" disabled={Boolean(versionTarget) || versionMutation.isPending} onClick={() => setUploadOpen(true)}>
+            <Button type="primary" disabled={Boolean(versionTarget) || versionMutation.isPending || uploadBlocked || blockedVersionGroups.length > 0 || uploadMutation.isPending} onClick={() => { if (currentAdmin()) setUploadOpen(true) }}>
               문서 추가
             </Button>
           ) : null}
@@ -731,9 +774,29 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       </Space>
 
       <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-        업로드 후 텍스트 추출과 AI 상세 분석이 백그라운드에서 처리됩니다. 문서
-        형식에 따라 미리보기가 제공되지 않을 수 있습니다.
+        문서 등록과 텍스트 추출은 별도 단계입니다. 새로 등록된 문서는 기존 자동 분석 절차를 따르며,
+        처리 완료는 AI 분석 또는 프로필 확정 완료를 의미하지 않습니다.
       </Typography.Paragraph>
+      {isAdmin && lastRegistration ? (
+        <Alert type="info" showIcon closable style={{ marginBottom: 12 }}
+          onClose={() => setLastRegistration(null)}
+          message={`최근 등록: 신규 ${lastRegistration.newCount}건 · 재사용 ${lastRegistration.reusedCount}건`}
+          description={recentProcessing
+            ? `처리 대기 ${recentProcessing.uploaded}건 · 처리 중 ${recentProcessing.processing}건 · 처리 완료 ${recentProcessing.ready}건 · 처리 실패 ${recentProcessing.failed}건${recentProcessing.other ? ` · 기타 ${recentProcessing.other}건` : ''}${recentProcessing.unavailable ? ` · 현재 목록 미확인 ${recentProcessing.unavailable}건` : ''}`
+            : '등록 결과는 확인됐습니다. 문서 상태 조회 결과를 확인해 주세요.'}
+        />
+      ) : null}
+      {viewerId && docsQuery.isSuccess ? (
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Typography.Text type="secondary">전체 활성 버전 처리 상태</Typography.Text>
+          <Tag>대기 {processing.uploaded}</Tag><Tag color="processing">처리 중 {processing.processing}</Tag>
+          <Tag color="success">완료 {processing.ready}</Tag><Tag color="error">실패 {processing.failed}</Tag>
+          {processing.other ? <Tag>기타 {processing.other}</Tag> : null}
+          {docsQuery.isFetching ? <Typography.Text type="secondary">상태 갱신 중…</Typography.Text> : null}
+        </Space>
+      ) : null}
+      {uploadBlocked ? <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+        message="등록 결과가 불확실하여 추가 등록을 잠갔습니다. 기존 등록 여부를 확인한 후 화면을 새로고침해 주세요." /> : null}
 
       <Space wrap style={{ marginBottom: 12 }}>
         <Select<'latest' | 'all'>
@@ -946,6 +1009,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
             <Upload
               maxCount={1}
               multiple={false}
+              accept={DOCUMENT_UPLOAD_ACCEPT}
               beforeUpload={() => false}
               disabled={versionMutation.isPending || blockedVersionGroups.includes(versionTarget.document_group_id)}
               fileList={versionFiles}
@@ -957,7 +1021,8 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
             >
               <Button>새 버전 파일 선택</Button>
             </Upload>
-            {versionFile && versionFile.size <= 0 ? <Typography.Text type="danger">빈 파일은 등록할 수 없습니다.</Typography.Text> : null}
+            {versionFiles.length > 0 && documentFileIssue(versionFile) ? <Typography.Text type="danger">{documentFileIssue(versionFile)}</Typography.Text> : null}
+            {versionProgress && versionMutation.isPending ? <Alert type="info" showIcon message={uploadProgressLabel(versionProgress)} /> : null}
             {!targetStillListed && !docsQuery.isFetching ? <Alert type="warning" showIcon message="최신 문서 상태가 변경되었습니다. 닫은 뒤 목록에서 다시 선택해 주세요." /> : null}
             {versionError ? <Alert type="error" showIcon message={versionError} /> : null}
           </Space>
@@ -967,27 +1032,46 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       <Modal
         title="문서 추가"
         open={uploadOpen}
-        onCancel={resetUploadModal}
-        onOk={() => uploadMutation.mutate()}
+        onCancel={() => { if (!uploadBusy.current) resetUploadModal() }}
+        onOk={() => void submitUpload()}
         confirmLoading={uploadMutation.isPending}
-        okText="업로드"
-        okButtonProps={{ disabled: !canUpload }}
-        destroyOnClose
-        width={640}
+        okText="문서 등록"
+        okButtonProps={{ disabled: !canUpload || uploadMutation.isPending }}
+        cancelButtonProps={{ disabled: uploadMutation.isPending }}
+        closable={!uploadMutation.isPending}
+        keyboard={!uploadMutation.isPending}
+        maskClosable={false}
+        destroyOnHidden
+        width={820}
       >
         <Typography.Paragraph type="secondary">
           각 파일은 별도 문서 그룹(v1)으로 등록됩니다. 기존 문서를 갱신하려면 해당 문서의
           새 버전 등록을 이용하세요. 파일마다 문서 종류를 지정한 뒤 한 번에 등록합니다.
         </Typography.Paragraph>
+        {docTypesQuery.isError ? <Alert type="error" showIcon style={{ marginBottom: 8 }}
+          message={apiErrorMessage(docTypesQuery.error, '문서 종류를 불러오지 못했습니다.')}
+          action={<Button size="small" disabled={uploadMutation.isPending} onClick={() => void docTypesQuery.refetch()}>다시 조회</Button>} /> : null}
         <Upload
           multiple
+          accept={DOCUMENT_UPLOAD_ACCEPT}
+          disabled={uploadMutation.isPending || uploadBlocked}
           beforeUpload={() => false}
           fileList={fileList}
           showUploadList={false}
-          onChange={({ fileList: next }) => setFileList(next)}
+          onChange={({ fileList: next }) => {
+            if (uploadBusy.current) return
+            setFileList(next)
+            setUploadError(null)
+          }}
         >
           <Button style={{ marginBottom: 12 }}>파일 선택</Button>
         </Upload>
+        <Typography.Paragraph type="secondary">
+          선택 {fileList.length}개 · 총 {formatFileSize(fileList.reduce((sum, file) => sum + (file.originFileObj?.size ?? 0), 0))}
+          {' · '}형식·크기·개수의 최종 검증은 서버에서 수행합니다.
+        </Typography.Paragraph>
+        {uploadProgress && uploadMutation.isPending ? <Alert type="info" showIcon message={uploadProgressLabel(uploadProgress)} /> : null}
+        {uploadError ? <Alert type="error" showIcon message={uploadError} style={{ marginBottom: 8 }} /> : null}
         {fileList.length > 0 ? (
           <Table
             size="small"
@@ -999,17 +1083,24 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                 title: '파일명',
                 key: 'name',
                 ellipsis: true,
-                render: (_, file) =>
-                  file.name || file.originFileObj?.name || file.uid,
+                render: (_, file) => (
+                  <Space direction="vertical" size={0}>
+                    <Typography.Text>{file.name || file.originFileObj?.name || file.uid}</Typography.Text>
+                    <Typography.Text type="secondary">{formatFileSize(file.originFileObj?.size ?? 0)}</Typography.Text>
+                    {documentFileIssue(file.originFileObj) ? <Typography.Text type="danger">{documentFileIssue(file.originFileObj)}</Typography.Text> : null}
+                  </Space>
+                ),
               },
               {
                 title: '문서 종류',
                 key: 'docType',
                 width: 260,
                 render: (_, file) => (
+                  <Space direction="vertical" size={2} style={{ width: '100%' }}>
                   <Select
                     style={{ width: '100%' }}
-                    placeholder="DOC_TYPE 선택"
+                    placeholder="문서 종류 선택"
+                    disabled={uploadMutation.isPending || uploadBlocked || !docTypesQuery.isSuccess}
                     options={docTypeOptions}
                     value={fileDocTypes[file.uid]?.documentTypeCode}
                     allowClear
@@ -1017,6 +1108,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                     showSearch
                     optionFilterProp="label"
                     onChange={(value) => {
+                      if (uploadBusy.current) return
                       setFileDocTypes((prev) => ({
                         ...prev,
                         [file.uid]: {
@@ -1026,6 +1118,10 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                       }))
                     }}
                   />
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {fileDocTypes[file.uid]?.source === 'suggested' ? '자동 제안' : fileDocTypes[file.uid]?.source === 'manual' && fileDocTypes[file.uid]?.documentTypeCode ? '직접 선택' : '종류 선택 필요'}
+                  </Typography.Text>
+                  </Space>
                 ),
               },
               {
@@ -1037,7 +1133,9 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                     type="link"
                     danger
                     size="small"
+                    disabled={uploadMutation.isPending || uploadBlocked}
                     onClick={() => {
+                      if (uploadBusy.current) return
                       setFileList((prev) => prev.filter((f) => f.uid !== file.uid))
                     }}
                   >
