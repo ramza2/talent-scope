@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Alert,
   Button,
+  Input,
   Modal,
+  Pagination,
   Select,
   Space,
   Switch,
@@ -31,9 +34,16 @@ import {
   restoreDocument,
   type DocumentListItem,
 } from '@/api/documents'
+import {
+  DOCUMENT_PAGE_SIZES, DOCUMENT_STATUS_OPTIONS, documentStatusLabel,
+  createDocumentListFilters, changeDocumentFilters, changeDocumentPage,
+  resetDocumentFilters, getDocumentPage, selectVisibleReadyIds,
+} from './documentListState'
 
 type Props = {
   personId: string
+  viewerId: string | undefined
+  viewerRole: 'ADMIN' | 'USER' | undefined
   isAdmin: boolean
   onChanged: () => Promise<void>
 }
@@ -111,10 +121,10 @@ function statusTag(status: string) {
         : status === 'PROCESSING'
           ? 'processing'
           : 'default'
-  return <Tag color={color}>{status}</Tag>
+  return <Tag color={color}>{documentStatusLabel(status)}</Tag>
 }
 
-export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
+export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChanged }: Props) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -124,13 +134,22 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
   )
   const [showDeleted, setShowDeleted] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
+  const [listFilters, setListFilters] = useState(createDocumentListFilters)
+  const [previousSelectionScope, setPreviousSelectionScope] = useState('')
+  const [modal, modalContext] = Modal.useModal()
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const includeDeleted = isAdmin && showDeleted
+  const docsKey = ['people', personId, 'documents', { viewerId, viewerRole, isAdmin, includeDeleted }] as const
 
   const docsQuery = useQuery({
-    queryKey: ['people', personId, 'documents', { showDeleted }],
-    queryFn: () =>
-      listPersonDocuments(personId, {
-        includeDeleted: isAdmin && showDeleted,
-      }),
+    queryKey: docsKey,
+    queryFn: () => listPersonDocuments(personId, { includeDeleted }),
+    enabled: Boolean(viewerId),
     refetchInterval: (query) => {
       const items = query.state.data?.data ?? []
       const pending = items.some(
@@ -315,19 +334,75 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
       message.error(apiErrorMessage(error, 'AI 상세 분석 시작에 실패했습니다.')),
   })
 
-  const selectableDocs = useMemo(() => {
-    const items = docsQuery.data?.data ?? []
-    return items.filter((d) => d.processing_status === 'READY' && !d.deleted_at)
-  }, [docsQuery.data])
+  const allDocs = viewerId && docsQuery.isSuccess ? docsQuery.data.data : []
+  const documentPage = getDocumentPage(allDocs, listFilters, includeDeleted)
+  if (docsQuery.isSuccess && documentPage.page !== listFilters.page) {
+    setListFilters((current) => ({ ...current, page: documentPage.page }))
+  }
+
+  const typeOptions = Array.from(new Map(allDocs.map((doc) => [
+    doc.document_type_code,
+    { value: doc.document_type_code, label: doc.document_type_name || doc.document_type_code },
+  ])).values()).sort((a, b) => a.label.localeCompare(b.label, 'ko-KR'))
+
+  const readyIds = selectVisibleReadyIds(documentPage.rows, documentPage.rows.map((row) => row.document_id))
+  const selectionScope = JSON.stringify([personId, viewerId, viewerRole, isAdmin, includeDeleted, listFilters, readyIds])
+  const scopeMatches = previousSelectionScope === selectionScope
+  if (!scopeMatches) {
+    setPreviousSelectionScope(selectionScope)
+    setSelectedKeys([])
+  }
+  const visibleSelectedKeys = isAdmin && scopeMatches
+    ? selectVisibleReadyIds(documentPage.rows, selectedKeys)
+    : []
+
+  const applyFilters = (patch: Parameters<typeof changeDocumentFilters>[1]) => {
+    setSelectedKeys([])
+    setListFilters((current) => changeDocumentFilters(current, patch))
+  }
+
+  const canStartAnalysis = isAdmin && visibleSelectedKeys.length > 0 &&
+    docsQuery.isSuccess && !docsQuery.isFetching &&
+    analysesQuery.isSuccess && !analysesQuery.isFetching &&
+    !hasActiveAnalysis && !analysisMutation.isPending
 
   const startAnalysis = () => {
-    const ids = selectedKeys.map(String)
-    Modal.confirm({
+    if (!canStartAnalysis) return
+    const ids = [...visibleSelectedKeys]
+    const actorStillValid = () => {
+      const actor = queryClient.getQueryState<{ id: string; role: string } | null>(['auth', 'me'])
+      return mounted.current && actor?.status === 'success' &&
+        actor.data?.id === viewerId && actor.data?.role === 'ADMIN'
+    }
+    modal.confirm({
       title: 'AI 상세 분석을 시작할까요?',
-      content: `선택한 문서 ${ids.length}건으로 PROFILE 분석을 요청합니다.`,
+      content: `현재 페이지에서 선택한 문서 ${ids.length}건으로 PROFILE 분석을 요청합니다.`,
       okText: '시작',
       cancelText: '취소',
-      onOk: () => analysisMutation.mutateAsync(ids),
+      onOk: async () => {
+        if (!actorStillValid()) {
+          message.warning('조회 대상 또는 권한이 변경되었습니다. 문서를 다시 선택해 주세요.')
+          return
+        }
+        const latest = await queryClient.fetchQuery({
+          queryKey: docsKey,
+          queryFn: () => listPersonDocuments(personId, { includeDeleted }),
+          staleTime: 0,
+        }).catch((error: unknown) => {
+          message.error(apiErrorMessage(error, '문서 상태를 다시 확인하지 못했습니다.'))
+          return undefined
+        })
+        if (!latest) return
+        const current = getDocumentPage(latest.data, listFilters, includeDeleted)
+        const valid = selectVisibleReadyIds(current.rows, ids)
+        if (!actorStillValid() || current.page !== documentPage.page ||
+            valid.length !== ids.length || valid.some((id, index) => id !== ids[index])) {
+          setSelectedKeys([])
+          message.warning('문서 상태 또는 목록이 변경되었습니다. 문서를 다시 선택해 주세요.')
+          return
+        }
+        return analysisMutation.mutateAsync(ids)
+      },
     })
   }
 
@@ -355,8 +430,8 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
     {
       title: '버전',
       dataIndex: 'version_no',
-      width: 80,
-      render: (v: number, row) => `v${v}${row.is_latest ? ' · latest' : ''}`,
+      width: 110,
+      render: (v: number, row) => `v${v}${row.is_latest ? ' · 최신' : ''}`,
     },
     {
       title: '파일명',
@@ -483,7 +558,8 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
 
   return (
     <div>
-      <Space style={{ marginBottom: 12, width: '100%', justifyContent: 'space-between' }}>
+      {modalContext}
+      <Space wrap style={{ marginBottom: 12, width: '100%', justifyContent: 'space-between' }}>
         <Typography.Title level={5} style={{ margin: 0 }}>
           문서
         </Typography.Title>
@@ -496,6 +572,7 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
                 onChange={(checked) => {
                   setShowDeleted(checked)
                   setSelectedKeys([])
+                  setListFilters((current) => ({ ...current, page: 1 }))
                 }}
                 size="small"
               />
@@ -511,11 +588,11 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
             >
               <span>
                 <Button
-                  disabled={selectedKeys.length === 0 || hasActiveAnalysis}
+                  disabled={!canStartAnalysis}
                   loading={analysisMutation.isPending}
                   onClick={startAnalysis}
                 >
-                  AI 상세 분석
+                  AI 상세 분석{visibleSelectedKeys.length ? ` (${visibleSelectedKeys.length}건)` : ''}
                 </Button>
               </span>
             </Tooltip>
@@ -533,34 +610,101 @@ export function DocumentsTab({ personId, isAdmin, onChanged }: Props) {
         형식에 따라 미리보기가 제공되지 않을 수 있습니다.
       </Typography.Paragraph>
 
-      <Table
-        rowKey={(r) => r.document_id}
-        loading={docsQuery.isLoading}
-        columns={columns}
-        dataSource={docsQuery.data?.data ?? []}
-        pagination={false}
-        locale={{ emptyText: '등록된 문서가 없습니다.' }}
-        rowSelection={
-          isAdmin
-            ? {
-                selectedRowKeys: selectedKeys,
-                onChange: setSelectedKeys,
-                getCheckboxProps: (row) => ({
-                  disabled:
-                    row.processing_status !== 'READY' || Boolean(row.deleted_at),
-                }),
-                selections: [
-                  {
-                    key: 'ready-all',
-                    text: 'READY 전체 선택',
-                    onSelect: () =>
-                      setSelectedKeys(selectableDocs.map((d) => d.document_id)),
-                  },
-                ],
-              }
-            : undefined
-        }
-      />
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Input
+          allowClear
+          aria-label="문서 제목 또는 파일명 검색"
+          placeholder="문서 제목 또는 파일명 검색"
+          value={listFilters.keyword}
+          onChange={(event) => applyFilters({ keyword: event.target.value })}
+          style={{ width: 250 }}
+        />
+        <Select
+          aria-label="문서 종류"
+          value={listFilters.type}
+          options={[{ value: '', label: '전체 종류' }, ...typeOptions]}
+          onChange={(type) => applyFilters({ type })}
+          style={{ minWidth: 140 }}
+        />
+        <Select
+          aria-label="처리 상태"
+          value={listFilters.status}
+          options={[{ value: '', label: '전체 상태' }, ...DOCUMENT_STATUS_OPTIONS]}
+          onChange={(status) => applyFilters({ status })}
+          style={{ width: 140 }}
+        />
+        <Select<'newest' | 'oldest'>
+          aria-label="등록일 정렬"
+          value={listFilters.sort}
+          options={[{ value: 'newest', label: '최근 등록순' }, { value: 'oldest', label: '오래된 등록순' }]}
+          onChange={(sort) => applyFilters({ sort })}
+          style={{ width: 150 }}
+        />
+        <Button onClick={() => {
+          setSelectedKeys([])
+          setListFilters(resetDocumentFilters)
+        }}>초기화</Button>
+        <Button loading={docsQuery.isFetching} onClick={() => void docsQuery.refetch()} disabled={!viewerId}>새로고침</Button>
+      </Space>
+
+      {!viewerId ? (
+        <Alert type="warning" showIcon message="문서 조회 권한을 확인할 수 없습니다." />
+      ) : docsQuery.isError ? (
+        <Alert type="error" showIcon
+          message={apiErrorMessage(docsQuery.error, '문서 목록을 불러오지 못했습니다.')}
+          action={<Button size="small" onClick={() => void docsQuery.refetch()}>다시 조회</Button>}
+        />
+      ) : (
+        <>
+          <Space wrap style={{ marginBottom: 8 }}>
+            <Typography.Text type="secondary">전체 {allDocs.length}건 · 조회 {documentPage.total}건</Typography.Text>
+            {isAdmin ? (
+              <Typography.Text type="secondary">
+                현재 페이지 선택 {visibleSelectedKeys.length}건 · 페이지 또는 조건 변경 시 선택 해제
+              </Typography.Text>
+            ) : null}
+          </Space>
+          <Table
+            rowKey={(r) => r.document_id}
+            loading={docsQuery.isLoading}
+            columns={columns}
+            dataSource={documentPage.rows}
+            pagination={false}
+            scroll={{ x: 1050 }}
+            locale={{ emptyText: allDocs.length ? '조회 조건에 맞는 문서가 없습니다.' : '등록된 문서가 없습니다.' }}
+            rowSelection={
+              isAdmin
+                ? {
+                    selectedRowKeys: visibleSelectedKeys,
+                    onChange: (keys) => setSelectedKeys(selectVisibleReadyIds(documentPage.rows, keys)),
+                    getCheckboxProps: (row) => ({
+                      disabled: row.processing_status !== 'READY' || Boolean(row.deleted_at),
+                    }),
+                    selections: [
+                      {
+                        key: 'ready-page',
+                        text: '현재 페이지 처리 완료 문서 전체 선택',
+                        onSelect: () => setSelectedKeys(readyIds),
+                      },
+                    ],
+                  }
+                : undefined
+            }
+          />
+          <Pagination
+            current={documentPage.page}
+            pageSize={listFilters.pageSize}
+            total={documentPage.total}
+            showSizeChanger
+            pageSizeOptions={DOCUMENT_PAGE_SIZES}
+            onChange={(page, pageSize) => {
+              setSelectedKeys([])
+              setListFilters((current) => changeDocumentPage(current, page, pageSize))
+            }}
+            style={{ marginTop: 12, justifyContent: 'flex-end' }}
+          />
+        </>
+      )}
 
       <Modal
         title="문서 추가"

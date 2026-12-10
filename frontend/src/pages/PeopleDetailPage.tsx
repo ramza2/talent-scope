@@ -767,6 +767,9 @@ export function PeopleDetailPage() {
             label: '문서',
             children: (
               <DocumentsTab
+                key={JSON.stringify([personId, me?.id, me?.role, canEdit])}
+                viewerId={me?.id}
+                viewerRole={me?.role}
                 personId={personId}
                 isAdmin={canEdit}
                 onChanged={invalidateAll}
