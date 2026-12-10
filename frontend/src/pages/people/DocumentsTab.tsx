@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
+  Drawer,
   Input,
   Modal,
   Pagination,
@@ -37,7 +38,7 @@ import {
 import {
   DOCUMENT_PAGE_SIZES, DOCUMENT_STATUS_OPTIONS, documentStatusLabel,
   createDocumentListFilters, changeDocumentFilters, changeDocumentPage,
-  resetDocumentFilters, getDocumentPage, selectVisibleReadyIds,
+  resetDocumentFilters, getDocumentPage, selectVisibleReadyIds, getDocumentHistory, getDocumentInventory,
 } from './documentListState'
 
 type Props = {
@@ -135,6 +136,9 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const [showDeleted, setShowDeleted] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [listFilters, setListFilters] = useState(createDocumentListFilters)
+  const [historyGroupId, setHistoryGroupId] = useState<string | null>(null)
+  const downloadInFlight = useRef(new Set<string>())
+  const [downloadingIds, setDownloadingIds] = useState<string[]>([])
   const [previousSelectionScope, setPreviousSelectionScope] = useState('')
   const [modal, modalContext] = Modal.useModal()
   const mounted = useRef(false)
@@ -336,6 +340,8 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
 
   const allDocs = viewerId && docsQuery.isSuccess ? docsQuery.data.data : []
   const documentPage = getDocumentPage(allDocs, listFilters, includeDeleted)
+  const inventory = getDocumentInventory(allDocs, includeDeleted)
+  const historyRows = getDocumentHistory(allDocs, historyGroupId, includeDeleted)
   if (docsQuery.isSuccess && documentPage.page !== listFilters.page) {
     setListFilters((current) => ({ ...current, page: documentPage.page }))
   }
@@ -407,17 +413,57 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   }
 
   const onDownload = async (doc: DocumentListItem) => {
-    try {
-      const blob = await downloadDocumentBlob(doc.document_id)
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = doc.original_filename
-      a.click()
-      URL.revokeObjectURL(url)
-    } catch (error) {
-      message.error(apiErrorMessage(error, '다운로드에 실패했습니다.'))
+    const id = doc.document_id
+    if (!viewerId || doc.deleted_at || downloadInFlight.current.has(id)) return
+    const sameViewer = () => {
+      const actor = queryClient.getQueryState<{ id: string; role: string } | null>(['auth', 'me'])
+      return mounted.current && actor?.status === 'success' &&
+        actor.data?.id === viewerId && actor.data?.role === viewerRole
     }
+    if (!sameViewer()) return
+    downloadInFlight.current.add(id)
+    setDownloadingIds((prev) => [...prev, id])
+    try {
+      const blob = await downloadDocumentBlob(id)
+      if (!sameViewer()) return
+      const url = URL.createObjectURL(blob)
+      try {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = doc.original_filename
+        document.body.appendChild(a)
+        try {
+          a.click()
+        } finally {
+          a.remove()
+        }
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (error) {
+      if (sameViewer()) message.error(apiErrorMessage(error, '다운로드에 실패했습니다.'))
+    } finally {
+      downloadInFlight.current.delete(id)
+      if (mounted.current) setDownloadingIds((prev) => prev.filter((key) => key !== id))
+    }
+  }
+
+  const renderFileActions = (row: DocumentListItem) => {
+    if (row.deleted_at) return null
+    return (
+      <>
+        <Button type="link" size="small" loading={downloadingIds.includes(row.document_id)}
+          onClick={() => void onDownload(row)}>원본 다운로드</Button>
+        {row.preview_available ? (
+          <Button type="link" size="small" href={documentPreviewUrl(row.document_id)}
+            target="_blank" rel="noopener noreferrer">미리보기</Button>
+        ) : (
+          <Tooltip title={previewUnavailableTooltip(row)}>
+            <span><Button type="link" size="small" disabled>미리보기</Button></span>
+          </Tooltip>
+        )}
+      </>
+    )
   }
 
   const columns: ColumnsType<DocumentListItem> = [
@@ -430,8 +476,19 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     {
       title: '버전',
       dataIndex: 'version_no',
-      width: 110,
-      render: (v: number, row) => `v${v}${row.is_latest ? ' · 최신' : ''}`,
+      width: 145,
+      render: (v: number, row) => (
+        <Space direction="vertical" size={0}>
+          <Space size={4}>
+            <span>v{v}</span>
+            {row.is_latest && !row.deleted_at ? <Tag color="blue">최신</Tag> : null}
+          </Space>
+          <Button type="link" size="small" style={{ paddingInline: 0 }}
+            onClick={() => setHistoryGroupId(row.document_group_id)}>
+            버전 이력 {inventory.groupCounts.get(row.document_group_id) ?? 0}건
+          </Button>
+        </Space>
+      ),
     },
     {
       title: '파일명',
@@ -478,42 +535,12 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     {
       title: '작업',
       key: 'actions',
-      width: 220,
+      width: 250,
       render: (_, row) => {
         const deleted = Boolean(row.deleted_at)
-        const previewButton = row.preview_available ? (
-          <Button
-            type="link"
-            size="small"
-            onClick={() =>
-              window.open(
-                documentPreviewUrl(row.document_id),
-                '_blank',
-                'noopener,noreferrer',
-              )
-            }
-          >
-            미리보기
-          </Button>
-        ) : (
-          <Tooltip title={previewUnavailableTooltip(row)}>
-            <span>
-              <Button type="link" size="small" disabled>
-                미리보기
-              </Button>
-            </span>
-          </Tooltip>
-        )
         return (
           <Space size="small" wrap>
-            {!deleted ? (
-              <>
-                <Button type="link" size="small" onClick={() => void onDownload(row)}>
-                  다운로드
-                </Button>
-                {previewButton}
-              </>
-            ) : null}
+            {renderFileActions(row)}
             {isAdmin && !deleted ? (
               <Button
                 type="link"
@@ -572,7 +599,8 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                 onChange={(checked) => {
                   setShowDeleted(checked)
                   setSelectedKeys([])
-                  setListFilters((current) => ({ ...current, page: 1 }))
+                  setHistoryGroupId(null)
+                  setListFilters((current) => changeDocumentFilters(current, checked ? { view: 'all' } : {}))
                 }}
                 size="small"
               />
@@ -611,6 +639,14 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       </Typography.Paragraph>
 
       <Space wrap style={{ marginBottom: 12 }}>
+        <Select<'latest' | 'all'>
+          aria-label="문서 버전 조회 범위"
+          value={includeDeleted ? 'all' : listFilters.view}
+          disabled={includeDeleted}
+          options={[{ value: 'latest', label: '최신 버전' }, { value: 'all', label: '전체 버전' }]}
+          onChange={(view) => applyFilters({ view })}
+          style={{ width: 130 }}
+        />
         <Input
           allowClear
           aria-label="문서 제목 또는 파일명 검색"
@@ -642,7 +678,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
         />
         <Button onClick={() => {
           setSelectedKeys([])
-          setListFilters(resetDocumentFilters)
+          setListFilters((current) => ({ ...resetDocumentFilters(current), view: includeDeleted ? 'all' : 'latest' }))
         }}>초기화</Button>
         <Button loading={docsQuery.isFetching} onClick={() => void docsQuery.refetch()} disabled={!viewerId}>새로고침</Button>
       </Space>
@@ -657,20 +693,31 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
       ) : (
         <>
           <Space wrap style={{ marginBottom: 8 }}>
-            <Typography.Text type="secondary">전체 {allDocs.length}건 · 조회 {documentPage.total}건</Typography.Text>
+            <Typography.Text type="secondary">
+              문서 그룹 {inventory.activeGroups}건 · 전체 활성 버전 {inventory.activeVersions}건
+              {includeDeleted ? ` · 삭제 버전 ${inventory.deletedVersions}건` : ''}
+              {' · '}조회 {documentPage.total}건
+            </Typography.Text>
             {isAdmin ? (
               <Typography.Text type="secondary">
                 현재 페이지 선택 {visibleSelectedKeys.length}건 · 페이지 또는 조건 변경 시 선택 해제
               </Typography.Text>
             ) : null}
           </Space>
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            {includeDeleted
+              ? '삭제된 문서를 포함할 때는 전체 버전을 표시합니다.'
+              : listFilters.view === 'latest'
+                ? '최신 버전만 표시합니다. 과거 문서의 검색·AI 분석은 전체 버전으로 전환해 주세요.'
+                : '전체 버전을 표시합니다. 문서별 버전 이력에서도 과거 원본을 확인할 수 있습니다.'}
+          </Typography.Paragraph>
           <Table
             rowKey={(r) => r.document_id}
             loading={docsQuery.isLoading}
             columns={columns}
             dataSource={documentPage.rows}
             pagination={false}
-            scroll={{ x: 1050 }}
+            scroll={{ x: 1150 }}
             locale={{ emptyText: allDocs.length ? '조회 조건에 맞는 문서가 없습니다.' : '등록된 문서가 없습니다.' }}
             rowSelection={
               isAdmin
@@ -705,6 +752,60 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
           />
         </>
       )}
+
+      <Drawer
+        title="문서 버전 이력"
+        width={850}
+        open={Boolean(historyGroupId && viewerId)}
+        onClose={() => setHistoryGroupId(null)}
+        destroyOnHidden
+      >
+        {docsQuery.isError ? (
+          <Alert type="error" showIcon message={apiErrorMessage(docsQuery.error, '버전 이력을 불러오지 못했습니다.')}
+            action={<Button size="small" onClick={() => void docsQuery.refetch()}>다시 조회</Button>} />
+        ) : (
+          <>
+            {historyRows[0] ? (
+              <Typography.Title level={5}>{historyRows[0].title}</Typography.Title>
+            ) : null}
+            <Typography.Paragraph type="secondary">
+              같은 문서 그룹의 버전 {historyRows.length}건입니다. 삭제·복원 또는 AI 분석은 문서 목록에서 수행합니다.
+            </Typography.Paragraph>
+            <Table<DocumentListItem>
+              size="small"
+              rowKey={(row) => row.document_id}
+              dataSource={historyRows}
+              loading={docsQuery.isLoading}
+              pagination={historyRows.length > 10 ? { pageSize: 10, showSizeChanger: false } : false}
+              locale={{ emptyText: '조회 가능한 버전이 없습니다.' }}
+              scroll={{ x: 700 }}
+              columns={[
+                {
+                  title: '버전', dataIndex: 'version_no', width: 90,
+                  render: (version: number, row) => (
+                    <Space size={4} wrap>
+                      v{version}
+                      {row.deleted_at ? <Tag color="error">삭제됨</Tag> : row.is_latest ? <Tag color="blue">최신</Tag> : null}
+                    </Space>
+                  ),
+                },
+                {
+                  title: '원본 파일명', dataIndex: 'original_filename', ellipsis: true,
+                  render: (name: string, row) => (
+                    <Space direction="vertical" size={0}>
+                      <Typography.Text>{name}</Typography.Text>
+                      <Typography.Text type="secondary">{formatFileSize(row.file_size)}</Typography.Text>
+                    </Space>
+                  ),
+                },
+                { title: '상태', dataIndex: 'processing_status', width: 110, render: (status: string) => statusTag(status) },
+                { title: '등록일', dataIndex: 'uploaded_at', width: 170, render: (value: string) => new Date(value).toLocaleString('ko-KR') },
+                { title: '원본 확인', key: 'actions', width: 210, render: (_, row) => <Space wrap size={4}>{renderFileActions(row)}</Space> },
+              ]}
+            />
+          </>
+        )}
+      </Drawer>
 
       <Modal
         title="문서 추가"

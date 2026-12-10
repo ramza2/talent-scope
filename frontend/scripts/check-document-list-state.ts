@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict'
 import {
   createDocumentListFilters, changeDocumentFilters, changeDocumentPage, resetDocumentFilters,
-  getDocumentPage, selectVisibleReadyIds, documentStatusLabel,
+  getDocumentPage, selectVisibleReadyIds, documentStatusLabel, getDocumentHistory, getDocumentInventory,
 } from '../src/pages/people/documentListState.ts'
 
 const initial = createDocumentListFilters()
 const row = (id: string, day: number, patch = {}) => ({
-  document_id: id, title: '경력기술서', original_filename: 'Resume.PDF',
+  document_id: id, document_group_id: id, version_no: 1, is_latest: true, title: '경력기술서', original_filename: 'Resume.PDF',
   document_type_code: 'DOC-CAREER', processing_status: 'READY',
   uploaded_at: `2026-12-${String(day).padStart(2, '0')}T00:00:00Z`,
   deleted_at: null as string | null, ...patch,
@@ -49,3 +49,38 @@ assert.equal(documentStatusLabel('READY'), '처리 완료')
 assert.equal(documentStatusLabel('FUTURE'), 'FUTURE')
 assert.deepEqual(rows.map(r => r.document_id), Array.from({ length: 25 }, (_, i) => `doc-${i + 1}`))
 console.log('TALENTSCOPE_UX06B1_DOCUMENT_LIST_STATE_PASS (28 assertions)')
+
+const versions = [
+  row('a-v1', 1, { document_group_id: 'a', version_no: 1, is_latest: false }),
+  row('b-v1', 2, { document_group_id: 'b', version_no: 1, is_latest: true }),
+  row('a-v2', 3, { document_group_id: 'a', version_no: 2, is_latest: true, processing_status: 'PROCESSING' }),
+  row('a-v3-deleted', 4, { document_group_id: 'a', version_no: 3, is_latest: false, deleted_at: '2026-12-05' }),
+  row('c-v1', 5, { document_group_id: 'c', version_no: 1, is_latest: true, processing_status: 'FAILED' }),
+  row('d-v1-deleted', 6, { document_group_id: 'd', version_no: 1, is_latest: false, deleted_at: '2026-12-07' }),
+]
+assert.equal(initial.view, 'latest')
+assert.deepEqual(getDocumentPage(versions, initial, false).rows.map(r => r.document_id), ['c-v1', 'a-v2', 'b-v1'])
+assert.deepEqual(getDocumentPage(versions, { ...initial, status: 'READY' }, false).rows.map(r => r.document_id), ['b-v1'])
+assert.deepEqual(getDocumentPage(versions, { ...initial, view: 'all', status: 'READY' }, false).rows.map(r => r.document_id), ['b-v1', 'a-v1'])
+assert.equal(getDocumentPage(versions, { ...initial, view: 'all' }, false).total, 4)
+assert.equal(getDocumentPage(versions, initial, true).total, 6)
+assert.deepEqual(getDocumentHistory(versions, 'a', false).map(r => r.document_id), ['a-v2', 'a-v1'])
+assert.deepEqual(getDocumentHistory(versions, 'a', true).map(r => r.document_id), ['a-v3-deleted', 'a-v2', 'a-v1'])
+assert.deepEqual(getDocumentHistory(versions, 'b', true).map(r => r.document_id), ['b-v1'])
+assert.deepEqual(getDocumentHistory(versions, 'd', false), [])
+assert.deepEqual(getDocumentHistory(versions, null, true), [])
+assert.deepEqual(getDocumentHistory(versions, 'missing', true), [])
+assert.equal(getDocumentInventory(versions, false).activeGroups, 3)
+assert.equal(getDocumentInventory(versions, false).activeVersions, 4)
+assert.equal(getDocumentInventory(versions, false).latestVersions, 3)
+assert.equal(getDocumentInventory(versions, false).deletedVersions, 0)
+assert.equal(getDocumentInventory(versions, false).groupCounts.get('a'), 2)
+assert.equal(getDocumentInventory(versions, true).deletedVersions, 2)
+assert.equal(getDocumentInventory(versions, true).groupCounts.get('a'), 3)
+assert.equal(getDocumentInventory(versions, true).groupCounts.get('d'), 1)
+assert.equal(changeDocumentFilters({ ...initial, page: 3 }, { view: 'all' }).page, 1)
+assert.equal(resetDocumentFilters({ ...initial, view: 'all' }).view, 'latest')
+assert.deepEqual(selectVisibleReadyIds(getDocumentPage(versions, initial, false).rows, ['a-v1','a-v2','b-v1']), ['b-v1'])
+assert.deepEqual(selectVisibleReadyIds(getDocumentPage(versions, { ...initial, view: 'all' }, false).rows, ['a-v1','a-v2','b-v1']), ['b-v1','a-v1'])
+assert.deepEqual(versions.map(r => r.document_id), ['a-v1','b-v1','a-v2','a-v3-deleted','c-v1','d-v1-deleted'])
+console.log('TALENTSCOPE_UX06B2_DOCUMENT_VERSION_VIEW_PASS (25 assertions)')
