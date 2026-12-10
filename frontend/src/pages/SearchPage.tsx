@@ -25,6 +25,7 @@ import {
 import { SearchConditionPanel } from '@/pages/search/SearchConditionPanel'
 import { SearchEvidenceDrawer } from '@/pages/search/SearchEvidenceDrawer'
 import { SearchProjectDrawer } from '@/pages/search/SearchProjectDrawer'
+import type { SearchProjectSelection } from '@/pages/search/searchProjectEvidence'
 import { SearchResultCard } from '@/pages/search/SearchResultCard'
 import {
   PAGE_SIZE_OPTIONS,
@@ -136,7 +137,7 @@ export function SearchPage() {
   const [followUpTouched, setFollowUpTouched] = useState(() => boot != null)
   const [interpretError, setInterpretError] = useState<string | null>(null)
   const [dismissedSearchError, setDismissedSearchError] = useState(false)
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
+  const [selectedProject, setSelectedProject] = useState<SearchProjectSelection | null>(null)
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null)
 
   const dirty = isSearchDirty(draftQuery, submittedRequest)
@@ -272,7 +273,7 @@ export function SearchPage() {
     setFollowUpTouched(false)
     setInterpretError(null)
     setDismissedSearchError(false)
-    setSelectedProjectId(null)
+    setSelectedProject(null)
     setSelectedEvidenceId(null)
     navigate('/search', { replace: true, state: {} })
     queryClient.removeQueries({ queryKey: ['search', 'people'] })
@@ -510,8 +511,14 @@ export function SearchPage() {
                   key={row.person_id}
                   result={row}
                   onOpenProfile={handleOpenProfile}
-                  onOpenProject={(id) => setSelectedProjectId(id)}
-                  onOpenEvidence={(id) => setSelectedEvidenceId(id)}
+                  onOpenProject={(selection) => {
+                    setSelectedEvidenceId(null)
+                    setSelectedProject(selection)
+                  }}
+                  onOpenEvidence={(id) => {
+                    setSelectedProject(null)
+                    setSelectedEvidenceId(id)
+                  }}
                 />
               ))}
             </Space>
@@ -533,11 +540,13 @@ export function SearchPage() {
         )}
       </Space>
 
-      <SearchProjectDrawer
-        projectId={selectedProjectId}
-        open={Boolean(selectedProjectId)}
-        onClose={() => setSelectedProjectId(null)}
-      />
+      {selectedProject ? (
+        <SearchProjectDrawer
+          key={JSON.stringify([selectedProject.personId, selectedProject.projectId, selectedProject.initialTab, selectedProject.evidenceIds])}
+          selection={selectedProject}
+          onClose={() => setSelectedProject(null)}
+        />
+      ) : null}
       <SearchEvidenceDrawer
         evidenceId={selectedEvidenceId}
         open={Boolean(selectedEvidenceId)}

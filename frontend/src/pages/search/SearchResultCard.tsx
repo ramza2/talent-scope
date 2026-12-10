@@ -9,10 +9,10 @@ import {
 import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
-  FileTextOutlined,
   ProfileOutlined,
 } from '@ant-design/icons'
-import { documentPreviewUrl } from '@/api/documents'
+import { EvidenceDocumentActions } from './EvidenceDocumentActions'
+import { createSearchProjectSelection, type SearchProjectSelection } from './searchProjectEvidence'
 import { GRADE_LABELS, formatCareerMonths, type TechnicalGrade } from '@/api/people'
 import type { EvidenceItem, MatchItem, SearchPersonResult } from '@/api/search'
 
@@ -64,7 +64,7 @@ function MatchTags({ matches }: { matches: MatchItem[] }) {
 type Props = {
   result: SearchPersonResult
   onOpenProfile: (personId: string) => void
-  onOpenProject: (projectId: string) => void
+  onOpenProject: (selection: SearchProjectSelection) => void
   onOpenEvidence: (evidenceId: string) => void
 }
 
@@ -125,7 +125,7 @@ export function SearchResultCard({
                       <Button
                         type="link"
                         style={{ padding: 0, height: 'auto' }}
-                        onClick={() => onOpenProject(p.project_id)}
+                        onClick={() => onOpenProject(createSearchProjectSelection(result.person_id, p.project_id, p.evidence_ids, 'detail'))}
                       >
                         {p.project_name}
                       </Button>
@@ -136,9 +136,14 @@ export function SearchResultCard({
                         </Typography.Text>
                       </div>
                       {(p.evidence_ids ?? []).length > 0 ? (
-                        <Typography.Text type="secondary">
-                          근거 {p.evidence_ids.length}건
-                        </Typography.Text>
+                        <Button
+                          type="link"
+                          size="small"
+                          style={{ paddingInline: 0 }}
+                          onClick={() => onOpenProject(createSearchProjectSelection(result.person_id, p.project_id, p.evidence_ids, 'evidence'))}
+                        >
+                          검색 근거 {new Set(p.evidence_ids.filter(Boolean)).size}건
+                        </Button>
                       ) : null}
                     </div>
                   </Space>
@@ -191,13 +196,6 @@ function EvidenceRow({
     item.page_no != null ? `${item.page_no}페이지` : null,
   ].filter(Boolean)
 
-  const previewHref =
-    item.document_id != null
-      ? item.page_no != null
-        ? `${documentPreviewUrl(item.document_id)}#page=${item.page_no}`
-        : documentPreviewUrl(item.document_id)
-      : null
-
   return (
     <Card size="small" type="inner">
       <Space direction="vertical" size={4} style={{ width: '100%' }}>
@@ -216,17 +214,11 @@ function EvidenceRow({
               근거 상세
             </Button>
           ) : null}
-          {previewHref ? (
-            <Button
-              size="small"
-              icon={<FileTextOutlined />}
-              href={previewHref}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              원문 보기
-            </Button>
-          ) : null}
+          <EvidenceDocumentActions
+            documentId={item.document_id}
+            versionNo={item.version_no}
+            pageNo={item.page_no}
+          />
         </Space>
       </Space>
     </Card>

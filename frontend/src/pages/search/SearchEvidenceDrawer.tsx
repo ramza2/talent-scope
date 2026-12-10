@@ -1,10 +1,10 @@
-import { Alert, Button, Descriptions, Drawer, Empty, Space, Spin, Typography } from 'antd'
-import { FileTextOutlined } from '@ant-design/icons'
+import { Alert, Descriptions, Drawer, Empty, Space, Spin, Typography } from 'antd'
 import { useQuery } from '@tanstack/react-query'
 
-import { documentPreviewUrl } from '@/api/documents'
+import { EvidenceDocumentActions } from './EvidenceDocumentActions'
 import { apiErrorMessage } from '@/api/errors'
 import { getEvidence } from '@/api/evidence'
+import { useAuthMe } from '@/app/auth'
 
 type Props = {
   evidenceId: string | null
@@ -13,23 +13,21 @@ type Props = {
 }
 
 export function SearchEvidenceDrawer({ evidenceId, open, onClose }: Props) {
+  const auth = useAuthMe()
+  const user = auth.isError ? null : auth.data
   const query = useQuery({
-    queryKey: ['evidence', evidenceId],
+    queryKey: ['search', 'evidence-detail', user?.id, user?.role, evidenceId],
     queryFn: () => getEvidence(evidenceId!),
-    enabled: open && Boolean(evidenceId),
+    enabled: open && Boolean(evidenceId && user),
+    retry: false,
   })
 
-  const evidence = query.data?.data
-  const previewHref =
-    evidence?.document?.id != null
-      ? evidence.page_no != null
-        ? `${documentPreviewUrl(evidence.document.id)}#page=${evidence.page_no}`
-        : documentPreviewUrl(evidence.document.id)
-      : null
+  const evidence = user && !query.isError && !query.isFetching ? query.data?.data : undefined
 
   return (
     <Drawer title="근거 상세" width={520} open={open} onClose={onClose} destroyOnHidden>
-      {query.isLoading ? <Spin /> : null}
+      {auth.isPending || query.isFetching ? <Spin /> : null}
+      {!auth.isPending && !user ? <Alert type="warning" showIcon message="근거 조회 권한을 확인할 수 없습니다." /> : null}
       {query.isError ? (
         <Alert
           type="error"
@@ -37,11 +35,16 @@ export function SearchEvidenceDrawer({ evidenceId, open, onClose }: Props) {
           message={apiErrorMessage(query.error, '근거 정보를 불러오지 못했습니다.')}
         />
       ) : null}
-      {!query.isLoading && !query.isError && !evidence ? (
+      {user && !query.isFetching && !query.isError && !evidence ? (
         <Empty description="근거 정보가 없습니다." />
       ) : null}
       {evidence ? (
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <EvidenceDocumentActions
+            documentId={evidence.document?.id}
+            versionNo={evidence.document?.version_no}
+            pageNo={evidence.page_no}
+          />
           <Descriptions column={1} size="small" bordered>
             <Descriptions.Item label="문서 제목">
               {evidence.document?.title || '—'}
@@ -77,16 +80,6 @@ export function SearchEvidenceDrawer({ evidenceId, open, onClose }: Props) {
                   ))}
             </Descriptions.Item>
           </Descriptions>
-          {previewHref ? (
-            <Button
-              icon={<FileTextOutlined />}
-              href={previewHref}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              원문 보기
-            </Button>
-          ) : null}
         </Space>
       ) : null}
     </Drawer>
