@@ -191,7 +191,13 @@ class PeopleRepository:
         total = int(self.db.execute(count_stmt).scalar_one())
 
         if sort == "name_asc":
-            base = base.order_by(PersonProfile.name.asc(), Person.updated_at.desc())
+            # Korean alphabetical order must not depend on the database locale.
+            # Resolve equal names/timestamps before OFFSET/LIMIT for stable pages.
+            base = base.order_by(
+                PersonProfile.name.collate("ko-KR-x-icu").asc(),
+                Person.updated_at.desc(),
+                Person.id.asc(),
+            )
         elif sort == "updated_asc":
             base = base.order_by(Person.updated_at.asc())
         else:
