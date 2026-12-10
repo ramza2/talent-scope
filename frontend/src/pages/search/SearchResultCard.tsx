@@ -9,10 +9,9 @@ import {
 import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
-  FileTextOutlined,
   ProfileOutlined,
 } from '@ant-design/icons'
-import { documentPreviewUrl } from '@/api/documents'
+import { EvidenceDocumentActions } from './EvidenceDocumentActions'
 import { GRADE_LABELS, formatCareerMonths, type TechnicalGrade } from '@/api/people'
 import type { EvidenceItem, MatchItem, SearchPersonResult } from '@/api/search'
 
@@ -191,13 +190,6 @@ function EvidenceRow({
     item.page_no != null ? `${item.page_no}페이지` : null,
   ].filter(Boolean)
 
-  const previewHref =
-    item.document_id != null
-      ? item.page_no != null
-        ? `${documentPreviewUrl(item.document_id)}#page=${item.page_no}`
-        : documentPreviewUrl(item.document_id)
-      : null
-
   return (
     <Card size="small" type="inner">
       <Space direction="vertical" size={4} style={{ width: '100%' }}>
@@ -216,17 +208,11 @@ function EvidenceRow({
               근거 상세
             </Button>
           ) : null}
-          {previewHref ? (
-            <Button
-              size="small"
-              icon={<FileTextOutlined />}
-              href={previewHref}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              원문 보기
-            </Button>
-          ) : null}
+          <EvidenceDocumentActions
+            documentId={item.document_id}
+            versionNo={item.version_no}
+            pageNo={item.page_no}
+          />
         </Space>
       </Space>
     </Card>
