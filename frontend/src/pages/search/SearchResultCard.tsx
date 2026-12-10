@@ -12,6 +12,7 @@ import {
   ProfileOutlined,
 } from '@ant-design/icons'
 import { EvidenceDocumentActions } from './EvidenceDocumentActions'
+import { createSearchProjectSelection, type SearchProjectSelection } from './searchProjectEvidence'
 import { GRADE_LABELS, formatCareerMonths, type TechnicalGrade } from '@/api/people'
 import type { EvidenceItem, MatchItem, SearchPersonResult } from '@/api/search'
 
@@ -63,7 +64,7 @@ function MatchTags({ matches }: { matches: MatchItem[] }) {
 type Props = {
   result: SearchPersonResult
   onOpenProfile: (personId: string) => void
-  onOpenProject: (projectId: string) => void
+  onOpenProject: (selection: SearchProjectSelection) => void
   onOpenEvidence: (evidenceId: string) => void
 }
 
@@ -124,7 +125,7 @@ export function SearchResultCard({
                       <Button
                         type="link"
                         style={{ padding: 0, height: 'auto' }}
-                        onClick={() => onOpenProject(p.project_id)}
+                        onClick={() => onOpenProject(createSearchProjectSelection(result.person_id, p.project_id, p.evidence_ids, 'detail'))}
                       >
                         {p.project_name}
                       </Button>
@@ -135,9 +136,14 @@ export function SearchResultCard({
                         </Typography.Text>
                       </div>
                       {(p.evidence_ids ?? []).length > 0 ? (
-                        <Typography.Text type="secondary">
-                          근거 {p.evidence_ids.length}건
-                        </Typography.Text>
+                        <Button
+                          type="link"
+                          size="small"
+                          style={{ paddingInline: 0 }}
+                          onClick={() => onOpenProject(createSearchProjectSelection(result.person_id, p.project_id, p.evidence_ids, 'evidence'))}
+                        >
+                          검색 근거 {new Set(p.evidence_ids.filter(Boolean)).size}건
+                        </Button>
                       ) : null}
                     </div>
                   </Space>
