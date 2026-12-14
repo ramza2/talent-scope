@@ -184,7 +184,7 @@ class _ScriptedLLM:
         )
 
 
-def _build_service(monkeypatch, llm, *, partial_recovery):
+def _build_service(monkeypatch, llm, *, partial_recovery, prompt_version="profile-extract-v25"):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -280,7 +280,7 @@ def _build_service(monkeypatch, llm, *, partial_recovery):
         ),
     )
     blocks = _six_page_blocks()
-    prompt = resolve_profile_prompt("profile-extract-v25")
+    prompt = resolve_profile_prompt(prompt_version)
     assert prompt.project_page_recall_split is True
 
     def run():
@@ -306,7 +306,8 @@ def _build_service(monkeypatch, llm, *, partial_recovery):
     return run, tracker, reached, service, llm
 
 
-def test_six_page_short_leaf_keeps_prior_projects_and_reaches_v39(monkeypatch):
+@pytest.mark.parametrize("prompt_version", ["profile-extract-v25", "profile-extract-v26"])
+def test_six_page_short_leaf_keeps_prior_projects_and_reaches_v39(monkeypatch, prompt_version):
     from app.modules.analysis.project_partial import ProjectPartialRecovery
 
     per_chunk: dict[int, int] = {}
@@ -328,7 +329,8 @@ def test_six_page_short_leaf_keeps_prior_projects_and_reaches_v39(monkeypatch):
 
     llm = _ScriptedLLM(chat_fn)
     run, tracker, reached, _service, _llm = _build_service(
-        monkeypatch, llm, partial_recovery=ProjectPartialRecovery()
+        monkeypatch, llm, partial_recovery=ProjectPartialRecovery(),
+        prompt_version=prompt_version,
     )
     candidate = run()
 
@@ -598,3 +600,141 @@ def test_v41_execution_generation_guard_still_blocks_stale_attempt():
 
     with pytest.raises(AnalysisAttemptSuperseded):
         lock_current_attempt(_DB(), run.id, started)
+
+
+def test_v47b3_v26_service_core_guard_diff_and_evidence(monkeypatch):
+    """Real staged extraction + post-merge Guard + Diff; fake external IO."""
+    from app.ai.prompts.profile_extract import resolve_profile_prompt
+    from app.modules.analysis.service import _RunContext
+    from app.modules.analysis.source_builder import (
+        AnalysisSourceBundle, DocumentSnapshot, DocumentSourceBlock, PageSnapshot,
+    )
+
+    names = ("정보처리기사", "ORACLE OCP 9i", "HP-UX CSA", "ITIL")
+    source = "자격\n" + "\n".join(names) + "\n수행프로젝트\n합성 시스템 운영"
+    texts = {(_DOC_ID, 1): source, (_DOC_ID, 2): "자격증\n이미지"}
+    prompt = resolve_profile_prompt("profile-extract-v26")
+    core_calls = []
+
+    def chat_fn(*, system_prompt, user_prompt, log_context, max_completion_tokens):
+        if log_context.get("phase") == "core":
+            assert system_prompt == prompt.core_system_prompt
+            assert "Do not output the same credential in both e[] and c[]" in system_prompt
+            core_calls.append(1)
+            return {
+                "p": {"n": "합성사용자"},
+                "e": [{"sc": name, "r": [{"d": "D1", "p": 1, "q": name}]} for name in names],
+                "c": [{"n": name, "r": [{"d": "D1", "p": 1, "q": name}]} for name in names],
+                "conf": 0.9,
+            }
+        assert log_context.get("phase") == "projects"
+        return {"pr": [{"n": "합성 시스템 운영",
+                        "r": [{"d": "D1", "p": 1, "q": "합성 시스템 운영"}]}]}
+
+    llm = _ScriptedLLM(chat_fn)
+    _, _, _, service, _ = _build_service(monkeypatch, llm, partial_recovery=None)
+    run_id, person_id = uuid4(), uuid4()
+    doc = DocumentSnapshot(
+        id=UUID(_DOC_ID), original_filename="synthetic.pptx", extension="pptx",
+        mime_type=None, storage_key="synthetic", preview_storage_key=None,
+        document_type_code="DOC-OTHER", document_type_name="기타", version_no=1,
+        person_id=person_id,
+        pages=[PageSnapshot(p, text, None) for (_, p), text in texts.items()],
+    )
+    service._claim_and_snapshot = MagicMock(return_value=_RunContext(
+        run_id=run_id, person_id=person_id, base_profile_version=1,
+        prompt_version=prompt.prompt_version, schema_version=prompt.schema_version,
+        documents=(doc,), catalog=(), code_catalog_text="",
+    ))
+    service.repo.list_active_codes.return_value = []
+    service.repo.get_profile_revision_snapshot.return_value = {}
+    service.source_builder = MagicMock()
+    service.source_builder.build.return_value = AnalysisSourceBundle(blocks=[
+        DocumentSourceBlock(
+            document_id=_DOC_ID, filename=doc.original_filename,
+            document_type=doc.document_type_code,
+            text="\n".join(f"[PAGE {p}]\n{text}" for (_, p), text in texts.items()),
+            page_count=2,
+        ),
+    ])
+    service._persist_reviewing = MagicMock(return_value="REVIEWING")
+    service._fail_run = MagicMock(side_effect=AssertionError("unexpected failure"))
+
+    assert service.run_analysis(run_id) == "REVIEWING"
+    assert core_calls
+    service._fail_run.assert_not_called()
+    service._persist_reviewing.assert_called_once()
+    result = service._persist_reviewing.call_args.kwargs
+    candidate, specs = result["candidate"], result["specs"]
+    assert candidate.education == []
+    assert {c.certification_name for c in candidate.certifications} == set(names)
+    assert len(candidate.certifications) == 4
+    assert not any(s.entity_type == "EDUCATION" for s in specs)
+    cert_diffs = [s for s in specs if s.entity_type == "CERTIFICATION"]
+    assert len(cert_diffs) == 4
+    for spec in cert_diffs:
+        assert spec.change_type == "NEW"
+        assert spec.review_status == "PENDING"
+        name = spec.new_value["certification_name"]
+        assert name in names
+        assert {"document_id": _DOC_ID, "page_no": 1, "quote_text": name} in spec.source_refs
+        assert spec.to_persist_dict()["new_value"]["source_refs"] == spec.source_refs
+    for cert in candidate.certifications:
+        assert any(
+            ref.document_id == _DOC_ID and ref.page_no == 1
+            and ref.quote_text == cert.certification_name
+            for ref in cert.source_refs
+        )
+    assert result["project_partial"] is None
+    service.db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "extension,doc_type,native_enabled,expected_partial,expected_native",
+    [
+        ("docx", "DOC-RESUME", True, True, True),
+        ("docx", "DOC-RESUME", False, True, False),
+        ("pptx", "DOC-RESUME", True, False, False),
+    ],
+)
+def test_v47b3_v26_docx_feature_gates(
+    monkeypatch, extension, doc_type, native_enabled, expected_partial, expected_native,
+):
+    """Check actual run_analysis eligibility; stop before extraction/IO."""
+    from app.modules.analysis.service import AnalysisService, _RunContext
+    from app.modules.analysis.source_builder import PromptSource
+
+    service = AnalysisService.__new__(AnalysisService)
+    service.settings = _settings(analysis_docx_native_inventory_enabled=native_enabled)
+    service.db = MagicMock()
+    service.repo = MagicMock()
+    run_id, person_id = uuid4(), uuid4()
+    doc = SimpleNamespace(id=UUID(_DOC_ID), extension=extension, document_type_code=doc_type)
+    service._claim_and_snapshot = MagicMock(return_value=_RunContext(
+        run_id=run_id, person_id=person_id, base_profile_version=1,
+        prompt_version="profile-extract-v26", schema_version="profile-candidate-v1",
+        documents=(doc,), catalog=(), code_catalog_text="",
+    ))
+    service.source_builder = MagicMock()
+    bundle = service.source_builder.build.return_value
+    bundle.vlm_transcriptions = []
+    bundle.total_vlm_pages = 0
+    bundle.build_prompt_source.return_value = PromptSource(
+        text="합성 원문", page_texts={(_DOC_ID, 1): "합성 원문"},
+        allowed_documents={_DOC_ID: {1}},
+    )
+    native = SimpleNamespace(rows=[object()])
+    service._load_native_docx_authority = MagicMock(return_value=native)
+    class StopAfterGate(Exception):
+        pass
+    service._extract_staged_compact_candidate = MagicMock(side_effect=StopAfterGate)
+    service._fail_run = MagicMock(return_value="SYNTHETIC_STOP")
+    assert service.run_analysis(run_id) == "SYNTHETIC_STOP"
+    assert isinstance(service._fail_run.call_args.args[1], StopAfterGate)
+    service._extract_staged_compact_candidate.assert_called_once()
+    kwargs = service._extract_staged_compact_candidate.call_args.kwargs
+    assert kwargs["prompt"].prompt_version == "profile-extract-v26"
+    assert (kwargs["partial_recovery"] is not None) is expected_partial
+    assert (kwargs.get("native_docx_authority") is native) is expected_native
+    assert service._load_native_docx_authority.call_count == int(expected_native)
+    service.db.commit.assert_not_called()
