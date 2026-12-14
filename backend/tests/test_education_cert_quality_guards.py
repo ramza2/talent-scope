@@ -1142,3 +1142,63 @@ def test_v47b1_employment_project_regression_with_misfile_fix() -> None:
     assert [c.certification_name for c in result.certifications] == ["정보처리기사"]
     assert [e.company_name for e in result.employment_history] == ["오픈링크"]
     assert [p.project_name for p in result.projects] == ["인프라 고도화"]
+
+
+def test_v47b1r1_header_only_page_has_no_table_authority() -> None:
+    from app.modules.analysis.candidate_quality_guards import (
+        _page_has_certification_table_body,
+    )
+
+    for text in ("자격증", "자격증\n이미지", "자격증\nPage 2", "자격증\n수행프로젝트\nITIL"):
+        assert not _page_has_certification_table_body(text, ("ITIL",))
+    assert _page_has_certification_table_body("자격\nITIL", ("ITIL",))
+    assert _page_has_certification_table_body("자격증\n정보처리기사 2006.12.18")
+
+
+def test_v47b1r1_project_only_reference_is_not_cert_evidence() -> None:
+    pages = {
+        (_SYNTH, 1): "자격증\n정보처리기사\n수행프로젝트\nITIL 적용",
+    }
+    candidate = ProfileCandidateDocument(
+        certifications=[
+            CertificationCandidate(certification_name="정보처리기사"),
+            CertificationCandidate(
+                certification_name="ITIL",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="ITIL 적용"),
+                ],
+            ),
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate, page_texts=pages, strict_section_authority=True,
+    )
+    assert [c.certification_name for c in result.certifications] == ["정보처리기사"]
+
+
+def test_v47b1r1_same_name_with_independent_education_is_preserved() -> None:
+    pages = {(_SYNTH, 1): "학력\nSYNTH ACADEMY\n자격증\nSYNTH ACADEMY"}
+    candidate = ProfileCandidateDocument(
+        education=[EducationCandidate(school_name="SYNTH ACADEMY")],
+        certifications=[CertificationCandidate(certification_name="SYNTH ACADEMY")],
+    )
+    result = apply_candidate_quality_guards(
+        candidate, page_texts=pages, strict_section_authority=True,
+    )
+    assert len(result.education) == len(result.certifications) == 1
+
+
+def test_v47b1r1_missing_source_and_non_strict_mode_keep_duplicate() -> None:
+    candidate = ProfileCandidateDocument(
+        education=[EducationCandidate(school_name="ITIL")],
+        certifications=[CertificationCandidate(certification_name="ITIL")],
+    )
+    for pages, strict in (
+        (None, True),
+        ({(_SYNTH, 1): "자격증\n이미지"}, True),
+        ({(_SYNTH, 1): "자격증\nITIL"}, False),
+    ):
+        result = apply_candidate_quality_guards(
+            candidate, page_texts=pages, strict_section_authority=strict,
+        )
+        assert len(result.education) == len(result.certifications) == 1
