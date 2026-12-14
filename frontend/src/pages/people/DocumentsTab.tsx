@@ -43,6 +43,9 @@ import {
   createDocumentListFilters, changeDocumentFilters, changeDocumentPage,
   resetDocumentFilters, getDocumentPage, selectVisibleReadyIds, getDocumentHistory, getDocumentInventory,
 } from './documentListState'
+import {
+  mergeFileDocTypeState, retainManualFileDocTypes, setManualFileDocType, type FileDocTypeState,
+} from './documentFileTypes'
 
 type Props = {
   personId: string
@@ -63,57 +66,6 @@ function previewUnavailableTooltip(row: DocumentListItem): string {
     return '미리보기를 사용할 수 없습니다. 원본 파일은 다운로드할 수 있습니다.'
   }
   return '미리보기를 사용할 수 없습니다. 원본 파일을 다운로드해 확인해 주세요.'
-}
-
-type FileDocTypeSource = 'manual' | 'suggested'
-
-type FileDocTypeState = {
-  documentTypeCode?: string
-  source: FileDocTypeSource | null
-}
-
-/** High-confidence filename rules aligned with backend `_suggest_doc_type` (no DOC-OTHER fallback). */
-export function suggestDocTypeFromFilename(filename: string): string | undefined {
-  const lower = filename.toLowerCase()
-  const mapping: Array<[readonly string[], string]> = [
-    [['이력서', 'resume', 'cv'], 'DOC-RESUME'],
-    [['경력기술', 'career'], 'DOC-CAREER'],
-    [['프로필', 'profile'], 'DOC-PROFILE'],
-    [['자격', 'cert'], 'DOC-CERT'],
-    [['kosa', '경력증명'], 'DOC-KOSA'],
-    [['포트폴리오', 'portfolio'], 'DOC-PORTFOLIO'],
-    [['학력', 'diploma', '졸업'], 'DOC-EDU'],
-  ]
-  for (const [keys, code] of mapping) {
-    if (keys.some((k) => lower.includes(k))) {
-      return code
-    }
-  }
-  return undefined
-}
-
-/** Merge per-file DOC_TYPE state keyed by UploadFile.uid; never overwrite manual picks. */
-export function mergeFileDocTypeState(
-  files: UploadFile[],
-  prev: Record<string, FileDocTypeState>,
-  activeCodes: ReadonlySet<string>,
-): Record<string, FileDocTypeState> {
-  const next: Record<string, FileDocTypeState> = {}
-  for (const file of files) {
-    const existing = prev[file.uid]
-    if (existing?.source === 'manual') {
-      next[file.uid] = existing
-      continue
-    }
-    const name = file.name || file.originFileObj?.name || ''
-    const suggested = suggestDocTypeFromFilename(name)
-    if (suggested && activeCodes.has(suggested)) {
-      next[file.uid] = { documentTypeCode: suggested, source: 'suggested' }
-    } else {
-      next[file.uid] = { documentTypeCode: undefined, source: null }
-    }
-  }
-  return next
 }
 
 function statusTag(status: string) {
@@ -139,7 +91,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const [versionProgress, setVersionProgress] = useState<UploadProgress | null>(null)
   const [lastRegistration, setLastRegistration] = useState<RegistrationSummary | null>(null)
   const [fileList, setFileList] = useState<UploadFile[]>([])
-  const [fileDocTypes, setFileDocTypes] = useState<Record<string, FileDocTypeState>>(
+  const [manualFileDocTypes, setManualFileDocTypes] = useState<Record<string, FileDocTypeState>>(
     {},
   )
   const [showDeleted, setShowDeleted] = useState(false)
@@ -230,13 +182,17 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
     [docTypeOptions],
   )
 
-  useEffect(() => {
-    if (!uploadOpen) return
-    if (docTypesQuery.isLoading) return
-    setFileDocTypes((prev) =>
-      mergeFileDocTypeState(fileList, prev, activeDocTypeCodes),
-    )
-  }, [uploadOpen, fileList, activeDocTypeCodes, docTypesQuery.isLoading])
+  const fileDocTypes = useMemo(
+    () => mergeFileDocTypeState(fileList, manualFileDocTypes, activeDocTypeCodes),
+    [fileList, manualFileDocTypes, activeDocTypeCodes],
+  )
+
+  const changeUploadFiles = (next: UploadFile[]) => {
+    if (uploadBusy.current) return
+    setFileList(next)
+    setManualFileDocTypes((prev) => retainManualFileDocTypes(next, prev))
+    setUploadError(null)
+  }
 
   const filesMissingDocType = useMemo(
     () =>
@@ -254,7 +210,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
   const resetUploadModal = () => {
     setUploadOpen(false)
     setFileList([])
-    setFileDocTypes({})
+    setManualFileDocTypes({})
     setUploadError(null)
     setUploadProgress(null)
   }
@@ -1058,11 +1014,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
           beforeUpload={() => false}
           fileList={fileList}
           showUploadList={false}
-          onChange={({ fileList: next }) => {
-            if (uploadBusy.current) return
-            setFileList(next)
-            setUploadError(null)
-          }}
+          onChange={({ fileList: next }) => changeUploadFiles(next)}
         >
           <Button style={{ marginBottom: 12 }}>파일 선택</Button>
         </Upload>
@@ -1109,17 +1061,13 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                     optionFilterProp="label"
                     onChange={(value) => {
                       if (uploadBusy.current) return
-                      setFileDocTypes((prev) => ({
-                        ...prev,
-                        [file.uid]: {
-                          documentTypeCode: value,
-                          source: 'manual',
-                        },
-                      }))
+                      setManualFileDocTypes((prev) => setManualFileDocType(prev, file.uid, value))
                     }}
                   />
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {fileDocTypes[file.uid]?.source === 'suggested' ? '자동 제안' : fileDocTypes[file.uid]?.source === 'manual' && fileDocTypes[file.uid]?.documentTypeCode ? '직접 선택' : '종류 선택 필요'}
+                    {!activeDocTypeCodes.has(fileDocTypes[file.uid]?.documentTypeCode ?? '')
+                      ? '종류 선택 필요'
+                      : fileDocTypes[file.uid]?.source === 'suggested' ? '자동 제안' : '직접 선택'}
                   </Typography.Text>
                   </Space>
                 ),
@@ -1135,8 +1083,7 @@ export function DocumentsTab({ personId, viewerId, viewerRole, isAdmin, onChange
                     size="small"
                     disabled={uploadMutation.isPending || uploadBlocked}
                     onClick={() => {
-                      if (uploadBusy.current) return
-                      setFileList((prev) => prev.filter((f) => f.uid !== file.uid))
+                      changeUploadFiles(fileList.filter((f) => f.uid !== file.uid))
                     }}
                   >
                     삭제

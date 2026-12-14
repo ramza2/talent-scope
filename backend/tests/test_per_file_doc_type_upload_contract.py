@@ -18,22 +18,34 @@ def test_documents_tab_has_no_global_single_type_logic() -> None:
     assert "docTypeSource" not in src
     assert "fileDocTypes" in src
     assert "mergeFileDocTypeState" in src
-    assert "suggestDocTypeFromFilename" in src
+    assert "retainManualFileDocTypes" in src
+    assert "setManualFileDocType" in src
+    assert "manualFileDocTypes" in src
+    assert "suggestDocTypeFromFilename" not in src
     assert "filesMissingDocType" in src
     assert "문서 종류를 선택하세요:" in src
     # Per-row Select, not a single global DOC_TYPE Select above Upload.
     assert "fileDocTypes[file.uid]" in src
-    assert "source: 'manual'" in src or 'source: "manual"' in src
-    assert "source: 'suggested'" in src or 'source: "suggested"' in src
+    helpers = _read("pages/people/documentFileTypes.ts")
+    assert "source: 'manual'" in helpers or 'source: "manual"' in helpers
+    assert "source: 'suggested'" in helpers or 'source: "suggested"' in helpers
 
 
 def test_documents_tab_cleanup_and_suggestion_helpers() -> None:
-    src = _read("pages/people/DocumentsTab.tsx")
+    src = _read("pages/people/documentFileTypes.ts")
+    assert "suggestDocTypeFromFilename" in src
     assert "existing?.source === 'manual'" in src or 'existing?.source === "manual"' in src
     assert "activeCodes.has(suggested)" in src
     # Removing a file drops its uid from merged state (only current files kept).
     assert "for (const file of files)" in src
     assert "prev[file.uid]" in src
+    ui = _read("pages/people/DocumentsTab.tsx")
+    assert "mergeFileDocTypeState(fileList, manualFileDocTypes, activeDocTypeCodes)" in ui
+    assert "retainManualFileDocTypes(next, prev)" in ui
+    assert "setManualFileDocTypes({})" in ui
+    assert "setFileDocTypes(" not in ui
+    assert "export function mergeFileDocTypeState" not in ui
+    assert "export function suggestDocTypeFromFilename" not in ui
 
 
 def test_promote_existing_person_documents_items_signature_and_index_mapping() -> None:
