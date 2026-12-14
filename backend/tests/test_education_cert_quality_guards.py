@@ -806,3 +806,339 @@ def test_local_adjacent_pair_requires_immediate_cert_name_cell() -> None:
         ["자격증", "정보처리기사", "비고", "2006.12.18"]
     )
     assert pairs is None or ("정보처리기사", "2006.12.18") not in pairs
+
+
+# ---------------------------------------------------------------------------
+# V47-B1: education←certification misfile + evidence-backed cert retention
+# ---------------------------------------------------------------------------
+
+_SYNTH = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+
+def _v47b1_duplicate_misfile_pages() -> dict[tuple[str, int], str]:
+    """Synthetic PPT-like pages: cert names on p1, header-only later pages."""
+    return {
+        (_SYNTH, 1): (
+            "성명 SYNTH_PERSON\n"
+            "자격\n"
+            "정보처리기사\n"
+            "ORACLE OCP 9i\n"
+            "HP-UX CSA\n"
+            "ITIL\n"
+            "수행프로젝트\n"
+            "보안관제 고도화 정보처리기사 활용\n"
+        ),
+        (_SYNTH, 5): "자격증\n이미지",
+        (_SYNTH, 6): "자격증\n이미지",
+        (_SYNTH, 7): "자격증\n이미지",
+        (_SYNTH, 8): "자격증\n이미지",
+    }
+
+
+def _v47b1_duplicate_misfile_candidate() -> ProfileCandidateDocument:
+    refs = [
+        SourceRef(document_id=_SYNTH, page_no=1, quote_text="정보처리기사"),
+        SourceRef(document_id=_SYNTH, page_no=1, quote_text="ORACLE OCP 9i"),
+        SourceRef(document_id=_SYNTH, page_no=1, quote_text="HP-UX CSA"),
+        SourceRef(document_id=_SYNTH, page_no=1, quote_text="ITIL"),
+    ]
+    names = ["정보처리기사", "ORACLE OCP 9i", "HP-UX CSA", "ITIL"]
+    return ProfileCandidateDocument(
+        education=[
+            EducationCandidate(
+                school_name=name,
+                source_refs=[refs[i]],
+            )
+            for i, name in enumerate(names)
+        ],
+        certifications=[
+            CertificationCandidate(
+                certification_name=name,
+                source_refs=[refs[i]],
+            )
+            for i, name in enumerate(names)
+        ],
+        projects=[
+            ProjectCandidate(
+                project_name="보안관제 고도화",
+                start_date="2020.01",
+                end_date="2021.12",
+                source_refs=[
+                    SourceRef(
+                        document_id=_SYNTH,
+                        page_no=1,
+                        quote_text="보안관제 고도화",
+                    )
+                ],
+            )
+        ],
+    )
+
+
+def test_v47b1_four_cert_education_duplicates_reclassified() -> None:
+    """CORE duplicate misfile: keep 4 certs, drop 4 education mirrors."""
+    pages = _v47b1_duplicate_misfile_pages()
+    candidate = _v47b1_duplicate_misfile_candidate()
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    assert len(result.education) == 0
+    assert len(result.certifications) == 4
+    assert {c.certification_name for c in result.certifications} == {
+        "정보처리기사",
+        "ORACLE OCP 9i",
+        "HP-UX CSA",
+        "ITIL",
+    }
+    # Evidence preserved on certifications
+    assert all(c.source_refs for c in result.certifications)
+    # Idempotent
+    again = apply_candidate_quality_guards(
+        result,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    assert again.education == result.education
+    assert again.certifications == result.certifications
+
+
+def test_v47b1_normal_education_and_cert_preserved() -> None:
+    pages = {
+        (_SYNTH, 1): (
+            "학력\n한림대학교 유전공학 학사\n"
+            "자격증\n정보처리기사 2006.12.18\n"
+        ),
+    }
+    candidate = ProfileCandidateDocument(
+        education=[
+            EducationCandidate(
+                school_name="한림대학교",
+                major="유전공학",
+                degree="학사",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="한림대학교")
+                ],
+            )
+        ],
+        certifications=[
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                acquired_date="2006.12.18",
+                source_refs=[
+                    SourceRef(
+                        document_id=_SYNTH, page_no=1, quote_text="정보처리기사"
+                    )
+                ],
+            )
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-PROFILE"},
+        strict_section_authority=True,
+    )
+    assert len(result.education) == 1
+    assert result.education[0].school_name == "한림대학교"
+    assert len(result.certifications) == 1
+    assert result.certifications[0].certification_name == "정보처리기사"
+
+
+def test_v47b1_mixed_real_school_plus_cert_misfiled_as_education() -> None:
+    pages = {
+        (_SYNTH, 1): (
+            "학력\n한림대학교 유전공학 학사\n"
+            "자격증\n정보처리기사\nITIL\n"
+            "수행프로젝트\n클라우드 전환 ITIL 적용\n"
+        ),
+        (_SYNTH, 2): "자격증\n이미지",
+    }
+    candidate = ProfileCandidateDocument(
+        education=[
+            EducationCandidate(school_name="한림대학교", major="유전공학", degree="학사"),
+            EducationCandidate(
+                school_name="정보처리기사",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="정보처리기사")
+                ],
+            ),
+            EducationCandidate(
+                school_name="ITIL",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="ITIL")
+                ],
+            ),
+        ],
+        certifications=[
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="정보처리기사")
+                ],
+            ),
+            CertificationCandidate(
+                certification_name="ITIL",
+                source_refs=[
+                    SourceRef(document_id=_SYNTH, page_no=1, quote_text="ITIL")
+                ],
+            ),
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    assert [e.school_name for e in result.education] == ["한림대학교"]
+    assert {c.certification_name for c in result.certifications} == {
+        "정보처리기사",
+        "ITIL",
+    }
+
+
+def test_v47b1_ambiguous_education_not_converted_without_cert_candidate() -> None:
+    """Do not invent certifications from education when c[] is empty."""
+    pages = {
+        (_SYNTH, 1): "학력\n정보처리기사\n한림대학교 학사\n",
+    }
+    candidate = ProfileCandidateDocument(
+        education=[
+            EducationCandidate(school_name="정보처리기사"),
+            EducationCandidate(school_name="한림대학교", degree="학사"),
+        ],
+        certifications=[],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    assert len(result.certifications) == 0
+    assert {e.school_name for e in result.education} == {"정보처리기사", "한림대학교"}
+
+
+def test_v47b1_insufficient_evidence_cert_still_dropped_in_project_only() -> None:
+    """No source_refs + only project-span hit → still drop under cert table body."""
+    pages = {
+        (_SYNTH, 1): (
+            "자격증\n"
+            "정보처리기사 2006.12.18\n"
+            "수행프로젝트\n"
+            "ORACLE OCP 9i 마이그레이션\n"
+        ),
+    }
+    candidate = ProfileCandidateDocument(
+        certifications=[
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                acquired_date="2006.12.18",
+                source_refs=[
+                    SourceRef(
+                        document_id=_SYNTH, page_no=1, quote_text="정보처리기사"
+                    )
+                ],
+            ),
+            # Appears only as project tech mention; no cert evidence refs.
+            CertificationCandidate(certification_name="ORACLE OCP 9i"),
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    names = {c.certification_name for c in result.certifications}
+    assert "정보처리기사" in names
+    assert "ORACLE OCP 9i" not in names
+
+
+def test_v47b1_duplicate_cert_names_not_doubled() -> None:
+    pages = _page_texts_hallym()
+    candidate = ProfileCandidateDocument(
+        certifications=[
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                acquired_date="2006.12.18",
+                source_refs=[
+                    SourceRef(document_id=_DOCX, page_no=1, quote_text="정보처리기사")
+                ],
+            ),
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                acquired_date="2006.12.18",
+                source_refs=[
+                    SourceRef(document_id=_KOSA, page_no=1, quote_text="경보처리기사")
+                ],
+            ),
+        ],
+        education=[
+            EducationCandidate(school_name="정보처리기사"),
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_DOCX: "DOC-PROFILE", _KOSA: "DOC-KOSA"},
+        strict_section_authority=True,
+    )
+    assert all(e.school_name != "정보처리기사" for e in result.education)
+    assert len(result.certifications) == 1
+
+
+def test_v47b1_employment_project_regression_with_misfile_fix() -> None:
+    pages = {
+        (_SYNTH, 1): (
+            "학력\n한림대학교 학사\n"
+            "자격증\n정보처리기사\n"
+            "근무경력\n오픈링크 2018.01 ~ 2022.12\n"
+            "수행프로젝트\n인프라 고도화 오픈링크 2020.01 ~ 2021.06\n"
+        ),
+    }
+    candidate = ProfileCandidateDocument(
+        education=[
+            EducationCandidate(school_name="한림대학교", degree="학사"),
+            EducationCandidate(school_name="정보처리기사"),
+        ],
+        certifications=[
+            CertificationCandidate(
+                certification_name="정보처리기사",
+                source_refs=[
+                    SourceRef(
+                        document_id=_SYNTH, page_no=1, quote_text="정보처리기사"
+                    )
+                ],
+            )
+        ],
+        employment_history=[
+            EmploymentCandidate(
+                company_name="오픈링크",
+                start_date="2018.01",
+                end_date="2022.12",
+            )
+        ],
+        projects=[
+            ProjectCandidate(
+                project_name="인프라 고도화",
+                customer_name="오픈링크",
+                start_date="2020.01",
+                end_date="2021.06",
+            )
+        ],
+    )
+    result = apply_candidate_quality_guards(
+        candidate,
+        page_texts=pages,
+        document_type_by_id={_SYNTH: "DOC-OTHER"},
+        strict_section_authority=True,
+    )
+    assert [e.school_name for e in result.education] == ["한림대학교"]
+    assert [c.certification_name for c in result.certifications] == ["정보처리기사"]
+    assert [e.company_name for e in result.employment_history] == ["오픈링크"]
+    assert [p.project_name for p in result.projects] == ["인프라 고도화"]

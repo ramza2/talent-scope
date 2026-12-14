@@ -2077,6 +2077,57 @@ def _cert_match_key(name: str | None) -> str | None:
     return _key(_cert_ocr_canonical_name(name))
 
 
+def _page_has_certification_table_body(page: str) -> bool:
+    """True when a page has a cert section with content beyond header labels.
+
+    Image-heavy PPT slides often extract only a short ``자격증`` label. Treating
+    those as a full certification table previously activated cross-section prune
+    and dropped legitimate certification candidates.
+    """
+    raw = str(page or "")
+    if not _CERT_SECTION_RE.search(raw):
+        return False
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if all(_CERT_HEADER_ONLY_RE.match(ln) for ln in lines):
+        return False
+    for line in lines:
+        if _CERT_HEADER_ONLY_RE.match(line):
+            continue
+        if _CERT_SECTION_RE.fullmatch(line):
+            continue
+        # Non-header residual (name, date, issuer, etc.)
+        return True
+    return False
+
+
+def _reject_education_matching_certifications(
+    education: list[EducationCandidate],
+    certifications: list[CertificationCandidate],
+) -> list[EducationCandidate]:
+    """Drop education rows that duplicate a certification name (LLM misfile).
+
+    Does not invent certifications from education. Only removes school_name
+    rows whose match key equals an existing certification candidate.
+    Idempotent: already-clean inputs are unchanged.
+    """
+    cert_keys = {
+        key
+        for row in certifications
+        if (key := _cert_match_key(row.certification_name)) is not None
+    }
+    if not cert_keys:
+        return education
+    kept: list[EducationCandidate] = []
+    for row in education:
+        school_key = _cert_match_key(row.school_name)
+        if school_key is not None and school_key in cert_keys:
+            continue
+        kept.append(row)
+    return kept
+
+
 def _is_known_ocr_cert_pair(a: str | None, b: str | None) -> bool:
     ka = _cert_match_key(a)
     kb = _cert_match_key(b)
@@ -2537,8 +2588,11 @@ def _v25_prune_cross_section_rows(
         _EDUCATION_SECTION_RE.search(str(page))
         for page in page_texts.values()
     )
+    # Header-only "자격증" pages (common on image PPT slides) must not alone
+    # activate certification-table authority; that previously dropped
+    # evidence-backed certs when names also appeared in project spans.
     has_certification_table = any(
-        _CERT_SECTION_RE.search(str(page))
+        _page_has_certification_table_body(str(page))
         for page in page_texts.values()
     )
     project_spans = [
@@ -2667,6 +2721,10 @@ def _v25_prune_cross_section_rows(
             certifications.append(row)
             continue
         if any(_line_has_company(span.text, name) for span in project_spans):
+            # Project-span mention alone is not enough to discard a cert that
+            # already carries source evidence (quote/page refs).
+            if row.source_refs:
+                certifications.append(row)
             continue
         certifications.append(row)
 
@@ -2911,6 +2969,12 @@ def apply_candidate_quality_guards(
         kept_employment = guarded.employment_history
         kept_education = guarded.education
         kept_certifications = guarded.certifications
+
+    # Always strip education rows that duplicate kept certification names
+    # (CORE often emits the same credentials under both e and c).
+    kept_education = _reject_education_matching_certifications(
+        kept_education, kept_certifications
+    )
 
     if (
         profile is candidate.profile
