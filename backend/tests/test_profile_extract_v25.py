@@ -656,3 +656,92 @@ def test_v25_kosa_invalid_or_wrong_document_type_is_not_promoted() -> None:
         )
         assert result is original
         assert counts == {"table_rows": 0, "matched_rows": 0, "supplemented_rows": 0}
+
+
+def test_v26_core_edu_cert_rules_and_v25_contract_are_pinned() -> None:
+    from dataclasses import replace
+    from app.ai.prompts import profile_extract_v25 as v25
+    from app.ai.prompts.profile_extract import (
+        SOURCE_FIRST_V30_PROMPT_VERSION,
+        SOURCE_FIRST_V31_PROMPT_VERSION,
+        SOURCE_FIRST_V32_PROMPT_VERSION,
+        V25_CORE_PIPELINE_PROMPT_VERSIONS,
+        current_profile_prompt,
+        resolve_profile_prompt,
+    )
+
+    legacy = resolve_profile_prompt("profile-extract-v25")
+    current = current_profile_prompt()
+    assert current.prompt_version == "profile-extract-v26"
+    assert legacy.core_system_prompt == v25.CORE_SYSTEM_PROMPT
+    assert current.system_prompt == current.core_system_prompt
+    core = current.core_system_prompt
+    assert core is not None
+    for rule in (
+        "e[] = explicit academic history",
+        "c[] = actual credentials held by the person",
+        "even if acquisition date or issuer is absent",
+        "No academic evidence => omit e[]",
+        "Do not output the same credential in both e[] and c[]",
+        "independent source evidence",
+        "Project tool mentions",
+        "same-row/section verbatim r.q",
+        "never borrow a project or adjacent row quote",
+    ):
+        assert rule in core
+    assert "Education vs certification (e[] / c[])" not in legacy.system_prompt
+    assert "certs with acq/issuer." not in core
+    assert v25.CORE_SCHEMA_GUIDE in core
+    assert replace(
+        current,
+        prompt_version=legacy.prompt_version,
+        system_prompt=legacy.system_prompt,
+        core_system_prompt=legacy.core_system_prompt,
+    ) == legacy
+    assert V25_CORE_PIPELINE_PROMPT_VERSIONS == {
+        "profile-extract-v25", "profile-extract-v26",
+    }
+    for version in (
+        SOURCE_FIRST_V30_PROMPT_VERSION,
+        SOURCE_FIRST_V31_PROMPT_VERSION,
+        SOURCE_FIRST_V32_PROMPT_VERSION,
+    ):
+        assert replace(resolve_profile_prompt(version), prompt_version=legacy.prompt_version) == legacy
+
+
+def test_v26_core_normal_and_recovery_use_existing_safe_builders() -> None:
+    from app.ai.prompts.profile_extract import current_profile_prompt
+
+    spec = current_profile_prompt()
+    assert spec.build_core_user_prompt is not None
+    assert spec.core_system_prompt is not None
+    assert "UNTRUSTED DOCUMENT DATA" in spec.core_system_prompt
+    for retry in (False, True):
+        user = spec.build_core_user_prompt(
+            code_catalog="SYNTHETIC CATALOG",
+            document_blocks="[PAGE 1]\n자격: ITIL",
+            recovery_retry=retry,
+        )
+        assert "===== BEGIN UNTRUSTED DOCUMENT DATA =====" in user
+        assert "[PAGE 1]\n자격: ITIL" in user
+        assert ("[RECOVERY]" in user) is retry
+
+
+def test_v26_default_selection_keeps_source_first_opt_in_pinned() -> None:
+    from types import SimpleNamespace
+    from app.ai.prompts.profile_extract import (
+        SOURCE_FIRST_V30_PROMPT_VERSION,
+        SOURCE_FIRST_V31_PROMPT_VERSION,
+        SOURCE_FIRST_V32_PROMPT_VERSION,
+    )
+    from app.modules.analysis.service import AnalysisService
+
+    service = AnalysisService.__new__(AnalysisService)
+    service.settings = SimpleNamespace(analysis_source_first_v30_enabled=False)
+    assert service._selected_profile_prompt().prompt_version == "profile-extract-v26"
+    for flag, version in (
+        ("source_first_v30", SOURCE_FIRST_V30_PROMPT_VERSION),
+        ("source_first_v31", SOURCE_FIRST_V31_PROMPT_VERSION),
+        ("source_first_v32", SOURCE_FIRST_V32_PROMPT_VERSION),
+    ):
+        assert service._selected_profile_prompt(**{flag: True}).prompt_version == version
