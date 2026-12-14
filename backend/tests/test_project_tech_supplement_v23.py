@@ -138,7 +138,10 @@ def test_flag_false_on_v22_true_on_v23() -> None:
         resolve_profile_prompt,
     )
 
-    assert CURRENT_PROFILE_PROMPT_VERSION == "profile-extract-v25"
+    assert CURRENT_PROFILE_PROMPT_VERSION == "profile-extract-v26"
+    assert resolve_profile_prompt(
+        CURRENT_PROFILE_PROMPT_VERSION
+    ).supplement_literal_project_tech_from_source is True
     assert v22.SUPPLEMENT_LITERAL_PROJECT_TECH_FROM_SOURCE is False
     assert resolve_profile_prompt(
         "profile-extract-v22"

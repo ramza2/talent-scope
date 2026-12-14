@@ -13,7 +13,7 @@ os.environ.setdefault("APP_SECRET_KEY", "test-secret")
 os.environ["APP_ENV"] = "test"
 
 
-def test_profile_extract_registry_current_is_v25() -> None:
+def test_profile_extract_registry_current_is_v26() -> None:
     from app.ai.prompts import profile_extract_v22 as v22
     from app.ai.prompts import profile_extract_v23 as v23
     from app.ai.prompts import profile_extract_v24 as v24
@@ -24,9 +24,9 @@ def test_profile_extract_registry_current_is_v25() -> None:
         resolve_profile_prompt,
     )
 
-    assert CURRENT_PROFILE_PROMPT_VERSION == "profile-extract-v25"
+    assert CURRENT_PROFILE_PROMPT_VERSION == "profile-extract-v26"
     cur = current_profile_prompt()
-    assert cur.prompt_version == "profile-extract-v25"
+    assert cur.prompt_version == "profile-extract-v26"
     assert cur.guard_core_section_authority is True
     assert cur.supplement_literal_project_tech_from_source is True
     assert v23.SUPPLEMENT_LITERAL_PROJECT_TECH_FROM_SOURCE is True

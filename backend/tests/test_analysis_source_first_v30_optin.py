@@ -1,4 +1,4 @@
-"""Single-run v30 opt-in contract: manual API only; auto/default remain v25."""
+"""Single-run v30 opt-in contract: manual API only; auto/default remain ordinary CORE."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def test_explicit_v30_manual_run_does_not_change_next_default_run(monkeypatch):
 
     assert [r["prompt_version"] for r in written] == [
         SOURCE_FIRST_V30_PROMPT_VERSION,
-        "profile-extract-v25",
+        "profile-extract-v26",
     ]
     assert len(enqueued) == 2
     assert all(user_id == actor_id for _, user_id in enqueued)
@@ -94,15 +94,15 @@ def test_explicit_v30_manual_run_does_not_change_next_default_run(monkeypatch):
     ]
     assert [a["after"]["prompt_version"] for a in audits] == [
         SOURCE_FIRST_V30_PROMPT_VERSION,
-        "profile-extract-v25",
+        "profile-extract-v26",
     ]
-    assert service._selected_profile_prompt().prompt_version == "profile-extract-v25"
+    assert service._selected_profile_prompt().prompt_version == "profile-extract-v26"
 
 
-def test_global_off_keeps_automatic_run_selection_v25():
+def test_global_off_keeps_automatic_run_selection_v26():
     service = AnalysisService.__new__(AnalysisService)
     service.settings = SimpleNamespace(analysis_source_first_v30_enabled=False)
-    assert service._selected_profile_prompt().prompt_version == "profile-extract-v25"
+    assert service._selected_profile_prompt().prompt_version == "profile-extract-v26"
     assert (
         service._selected_profile_prompt(source_first_v30=True).prompt_version
         == SOURCE_FIRST_V30_PROMPT_VERSION

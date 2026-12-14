@@ -21,6 +21,8 @@ from app.ai.prompts.profile_extract import (
     SOURCE_FIRST_V30_PROMPT_VERSION,
     SOURCE_FIRST_V31_PROMPT_VERSION,
     SOURCE_FIRST_V32_PROMPT_VERSION,
+    V25_CORE_PIPELINE_PROMPT_VERSIONS,
+    V25_PROFILE_PROMPT_VERSION,
     current_profile_prompt,
     resolve_profile_prompt,
 )
@@ -927,7 +929,7 @@ class AnalysisService:
             partial_recovery = (
                 ProjectPartialRecovery()
                 if (
-                    claimed.prompt_version == "profile-extract-v25"
+                    claimed.prompt_version in V25_CORE_PIPELINE_PROMPT_VERSIONS
                     and len(claimed.documents) == 1
                     and (claimed.documents[0].extension or "").lower().lstrip(".") == "docx"
                     and _documents_are_rich_profile_type(claimed.documents)
@@ -938,7 +940,7 @@ class AnalysisService:
             native_docx_authority: NativeDocxProjectAuthority | None = None
             if (
                 getattr(self.settings, "analysis_docx_native_inventory_enabled", False)
-                and claimed.prompt_version == "profile-extract-v25"
+                and claimed.prompt_version in V25_CORE_PIPELINE_PROMPT_VERSIONS
                 and len(claimed.documents) == 1
                 and (claimed.documents[0].extension or "").lower().lstrip(".") == "docx"
                 and (claimed.documents[0].document_type_code or "").upper()
@@ -4051,8 +4053,9 @@ class AnalysisService:
                 SOURCE_FIRST_V32_PROMPT_VERSION,
             }:
                 raise ValueError("SOURCE_FIRST_FALLBACK_PROMPT_VERSION_MISMATCH")
-            # Fallback rows use the normal v25 UI, not Source-First labels.
-            run.prompt_version = current_profile_prompt().prompt_version
+            # These Source-First variants still use v25 CORE/PROJECTS prompts.
+            # Record the actual fallback contract, not the evolving default.
+            run.prompt_version = V25_PROFILE_PROMPT_VERSION
         confidence = candidate.analysis.overall_confidence
         self.repo.replace_diffs(run_id, [s.to_persist_dict() for s in specs])
         candidate_json = candidate.to_storage_dict()

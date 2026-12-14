@@ -32,10 +32,17 @@ from app.ai.prompts import (
     profile_extract_v23,
     profile_extract_v24,
     profile_extract_v25,
+    profile_extract_v26,
 )
 from app.ai.providers.errors import AIProviderError
 
-CURRENT_PROFILE_PROMPT_VERSION = "profile-extract-v25"
+V25_PROFILE_PROMPT_VERSION = profile_extract_v25.PROMPT_VERSION
+V26_PROFILE_PROMPT_VERSION = profile_extract_v26.PROMPT_VERSION
+CURRENT_PROFILE_PROMPT_VERSION = V26_PROFILE_PROMPT_VERSION
+# v26 changes CORE instructions only; retain the v25 ordinary-run DOCX features.
+V25_CORE_PIPELINE_PROMPT_VERSIONS = frozenset({
+    V25_PROFILE_PROMPT_VERSION, V26_PROFILE_PROMPT_VERSION,
+})
 SOURCE_FIRST_V30_PROMPT_VERSION = "profile-source-first-v30-native-direct"
 # V31: same v25 extraction contract; runtime skips PROJECT LLM when native-first
 # assembly succeeds. Distinct version keeps V30 post-LLM swap behavior unchanged.
@@ -249,20 +256,28 @@ _REGISTRY: dict[str, ProfilePromptSpec] = {
     profile_extract_v25.PROMPT_VERSION: _spec_from_staged_module(profile_extract_v25),
 }
 
+# v26 only revises CORE instructions; preserve all v25 flags and builders.
+_REGISTRY[V26_PROFILE_PROMPT_VERSION] = replace(
+    _REGISTRY[V25_PROFILE_PROMPT_VERSION],
+    prompt_version=V26_PROFILE_PROMPT_VERSION,
+    system_prompt=profile_extract_v26.CORE_SYSTEM_PROMPT,
+    core_system_prompt=profile_extract_v26.CORE_SYSTEM_PROMPT,
+)
+
 # v30 uses the unchanged v25 AI extraction prompt for all nonproject fields.
 # Its distinctive prompt_version pins Source-First handling per new analysis run.
 _REGISTRY[SOURCE_FIRST_V30_PROMPT_VERSION] = replace(
-    _REGISTRY[CURRENT_PROFILE_PROMPT_VERSION],
+    _REGISTRY[V25_PROFILE_PROMPT_VERSION],
     prompt_version=SOURCE_FIRST_V30_PROMPT_VERSION,
 )
 # v31 reuses the same v25 prompt/pipeline flags; only runtime orchestration differs.
 _REGISTRY[SOURCE_FIRST_V31_PROMPT_VERSION] = replace(
-    _REGISTRY[CURRENT_PROFILE_PROMPT_VERSION],
+    _REGISTRY[V25_PROFILE_PROMPT_VERSION],
     prompt_version=SOURCE_FIRST_V31_PROMPT_VERSION,
 )
 # v32 reuses v31/v25 prompts; CORE pre-split is selected by prompt_version only.
 _REGISTRY[SOURCE_FIRST_V32_PROMPT_VERSION] = replace(
-    _REGISTRY[CURRENT_PROFILE_PROMPT_VERSION],
+    _REGISTRY[V25_PROFILE_PROMPT_VERSION],
     prompt_version=SOURCE_FIRST_V32_PROMPT_VERSION,
 )
 

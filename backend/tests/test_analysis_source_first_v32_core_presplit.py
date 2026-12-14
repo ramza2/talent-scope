@@ -13,7 +13,6 @@ from app.ai.prompts.profile_extract import (
     SOURCE_FIRST_V30_PROMPT_VERSION,
     SOURCE_FIRST_V31_PROMPT_VERSION,
     SOURCE_FIRST_V32_PROMPT_VERSION,
-    current_profile_prompt,
     resolve_profile_prompt,
 )
 from app.ai.schemas.profile_candidate import ProfileCandidateDocument
@@ -61,7 +60,7 @@ def test_v32_opt_in_default_false_and_exclusive():
 def test_v32_prompt_selection_preserves_v25_v30_v31_defaults():
     service = AnalysisService.__new__(AnalysisService)
     service.settings = SimpleNamespace(analysis_source_first_v30_enabled=False)
-    assert service._selected_profile_prompt().prompt_version == "profile-extract-v25"
+    assert service._selected_profile_prompt().prompt_version == "profile-extract-v26"
     assert (
         service._selected_profile_prompt(source_first_v30=True).prompt_version
         == SOURCE_FIRST_V30_PROMPT_VERSION
@@ -78,7 +77,7 @@ def test_v32_prompt_selection_preserves_v25_v30_v31_defaults():
         service._selected_profile_prompt(
             source_first_v31=True, source_first_v32=True
         )
-    v25 = current_profile_prompt()
+    v25 = resolve_profile_prompt("profile-extract-v25")
     v32 = resolve_profile_prompt(SOURCE_FIRST_V32_PROMPT_VERSION)
     assert v32.core_system_prompt == v25.core_system_prompt
     assert v32.projects_system_prompt == v25.projects_system_prompt
@@ -637,6 +636,6 @@ def test_v32_create_analysis_opt_in_is_per_run(monkeypatch):
     )
     assert [r["prompt_version"] for r in written] == [
         SOURCE_FIRST_V32_PROMPT_VERSION,
-        "profile-extract-v25",
+        "profile-extract-v26",
     ]
     assert [a["after"]["source_first_v32_opt_in"] for a in audits] == [True, False]
