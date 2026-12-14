@@ -1,14 +1,15 @@
 /**
  * Focused behavior checks for per-file DOC_TYPE upload (no vitest / esbuild).
- * Mirrors promoteExistingPersonDocuments + mergeFileDocTypeState algorithms;
- * source contract tests lock the TypeScript implementation to the same shape.
+ * Imports the actual file-type helpers. The legacy upload sequence is a mirror;
+ * check-document-upload-api.ts exercises the actual API module.
  *
- * Run: node scripts/test-per-file-doc-type-upload.mjs
+ * Run: node --experimental-strip-types scripts/test-per-file-doc-type-upload.mjs
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { suggestDocTypeFromFilename, mergeFileDocTypeState } from '../src/pages/people/documentFileTypes.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(__dirname, '..')
@@ -20,42 +21,6 @@ const documentsTabTsx = fs.readFileSync(
   path.join(root, 'src/pages/people/DocumentsTab.tsx'),
   'utf8',
 )
-
-function suggestDocTypeFromFilename(filename) {
-  const lower = filename.toLowerCase()
-  const mapping = [
-    [['이력서', 'resume', 'cv'], 'DOC-RESUME'],
-    [['경력기술', 'career'], 'DOC-CAREER'],
-    [['프로필', 'profile'], 'DOC-PROFILE'],
-    [['자격', 'cert'], 'DOC-CERT'],
-    [['kosa', '경력증명'], 'DOC-KOSA'],
-    [['포트폴리오', 'portfolio'], 'DOC-PORTFOLIO'],
-    [['학력', 'diploma', '졸업'], 'DOC-EDU'],
-  ]
-  for (const [keys, code] of mapping) {
-    if (keys.some((k) => lower.includes(k))) return code
-  }
-  return undefined
-}
-
-function mergeFileDocTypeState(files, prev, activeCodes) {
-  const next = {}
-  for (const file of files) {
-    const existing = prev[file.uid]
-    if (existing?.source === 'manual') {
-      next[file.uid] = existing
-      continue
-    }
-    const name = file.name || file.originFileObj?.name || ''
-    const suggested = suggestDocTypeFromFilename(name)
-    if (suggested && activeCodes.has(suggested)) {
-      next[file.uid] = { documentTypeCode: suggested, source: 'suggested' }
-    } else {
-      next[file.uid] = { documentTypeCode: undefined, source: null }
-    }
-  }
-  return next
-}
 
 /** Same flow as frontend/src/api/documents.ts promoteExistingPersonDocuments. */
 async function promoteExistingPersonDocuments(opts, deps) {
