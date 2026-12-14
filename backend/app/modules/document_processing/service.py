@@ -377,7 +377,11 @@ class DocumentProcessingService:
         if not pdf_bytes.startswith(b"%PDF"):
             raise ConverterError("변환 결과가 유효한 PDF가 아닙니다.")
 
-        result = extract_pdf_pages(pdf_bytes)
+        result = (
+            extract_pdf_pages(pdf_bytes, pptx_preview=True)
+            if extension == "pptx"
+            else extract_pdf_pages(pdf_bytes)
+        )
         # DOCX → PDF only: structure 경력기술서 project tables in layout_json
         # without replacing extracted_text (Evidence stays on original text).
         if extension == "docx":

@@ -24,6 +24,12 @@ from app.modules.analysis.vlm_table_banding import (
     is_valid_table_band_transcription,
     normalize_table_band_transcription,
 )
+from app.modules.document_processing.parsers.pdf import (
+    PPTX_IMAGE_COVERAGE_KEY,
+    PPTX_VISUAL_TEXT_LIMIT,
+    pptx_image_coverage,
+    pptx_visual_needs_vlm,
+)
 from app.modules.document_processing.types import (
     IMAGE_EXTENSIONS,
     MIN_TEXT_CHARS_FOR_READY_PAGE,
@@ -339,6 +345,8 @@ class AnalysisSourceBuilder:
             table_calls_used = 0
             pdf_doc: pymupdf.Document | None = None
             native_career_by_page: dict[int, list[dict[str, Any]]] | None = None
+            is_pptx = (doc.extension or "").lower().strip() == "pptx"
+            pptx_preview_open_attempted = False
             try:
                 for page in pages:
                     text = (page.extracted_text or "").strip()
@@ -347,6 +355,33 @@ class AnalysisSourceBuilder:
                         extraction_method=page.extraction_method,
                         layout_json=page.layout_json,
                     )
+
+                    # Legacy PPTX pages have no stored visual geometry. Inspect
+                    # only sparse-text candidates, with available VLM budget.
+                    # Do not mutate the snapshot (CAS persistence expects it).
+                    if (
+                        is_pptx
+                        and doc.preview_storage_key
+                        and not needs_vlm
+                        and len(text) < PPTX_VISUAL_TEXT_LIMIT
+                        and not _already_vlm_transcribed(
+                            extraction_method=page.extraction_method,
+                            layout_json=page.layout_json,
+                        )
+                        and self.vlm is not None
+                        and vlm_used < vlm_budget
+                    ):
+                        layout = _layout_dict(page.layout_json)
+                        coverage = layout.get(PPTX_IMAGE_COVERAGE_KEY)
+                        if PPTX_IMAGE_COVERAGE_KEY not in layout:
+                            if pdf_doc is None and not pptx_preview_open_attempted:
+                                pptx_preview_open_attempted = True
+                                pdf_doc = self._open_render_source(doc)
+                            if pdf_doc is not None and 0 < page.page_no <= len(pdf_doc):
+                                coverage = pptx_image_coverage(
+                                    pdf_doc.load_page(page.page_no - 1)
+                                )
+                        needs_vlm = pptx_visual_needs_vlm(text, coverage)
 
                     # A completed VLM page normally stays untouched. Opt-in
                     # table banding may refresh text in memory only (never
@@ -492,9 +527,11 @@ class AnalysisSourceBuilder:
                             # Fail closed: keep stored extracted_text as-is.
 
                     if needs_vlm and self.vlm is not None and vlm_used < vlm_budget:
-                        if pdf_doc is None:
+                        if pdf_doc is None and (not is_pptx or not pptx_preview_open_attempted):
+                            if is_pptx:
+                                pptx_preview_open_attempted = True
                             pdf_doc = self._open_render_source(doc)
-                        if pdf_doc is not None:
+                        if pdf_doc is not None and 0 < page.page_no <= len(pdf_doc):
                             page_context = {
                                 **(log_context or {}),
                                 "document_id": doc_id,
