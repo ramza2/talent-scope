@@ -101,6 +101,7 @@ jobs:
             tests/test_analysis_guard_refresh.py \
             tests/test_analysis_vlm_table_banding.py \
             tests/test_pptx_image_vlm_selection.py \
+            tests/test_pptx_native_certifications.py \
             tests/test_dashboard.py
 
       - name: Run NEW Diff evidence review regression
