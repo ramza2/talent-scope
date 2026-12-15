@@ -17,7 +17,6 @@ from app.modules.analysis.native_certification_recovery import (
     load_native_certifications,
     supplement_native_certifications,
 )
-from app.modules.analysis.pptx_native_certifications import NativeCertification
 from app.modules.analysis.source_builder import (
     AnalysisSourceBundle, DocumentSnapshot, DocumentSourceBlock, PageSnapshot,
 )
@@ -215,5 +214,57 @@ def test_run_analysis_recovers_before_diff_with_no_provider_or_db_io(
     assert len(specs) == expected
     if expected == 4:
         assert all(s.source_refs and s.review_status == "PENDING" for s in specs)
+    svc._fail_run.assert_not_called()
+    svc.db.commit.assert_not_called()
+
+
+def test_v26_real_staged_core_projects_and_native_recovery(monkeypatch):
+    """Actual compact extraction with a scripted LLM and real source builder."""
+    from app.modules.analysis.service import _RunContext
+    from app.modules.analysis.source_builder import AnalysisSourceBuilder
+    from test_project_partial_v42_service import _ScriptedLLM, _build_service
+
+    page = "자 격 증\n" + VALUE + "\n수행프로젝트\n합성 시스템 운영"
+    store, doc = _fixture(page=page)
+    calls = []
+
+    def chat_fn(*, system_prompt, user_prompt, log_context, max_completion_tokens):
+        phase = log_context["phase"]
+        calls.append(phase)
+        if phase == "core":
+            return {
+                "p": {"n": "합성사용자"},
+                "c": [{"n": NAMES[0], "r": [{"d": "D1", "p": 1, "q": NAMES[0]}]}],
+                "conf": 0.8,
+            }
+        assert phase == "projects"
+        return {"pr": [{"n": "합성 시스템 운영",
+                        "r": [{"d": "D1", "p": 1, "q": "합성 시스템 운영"}]}]}
+
+    llm = _ScriptedLLM(chat_fn)
+    _, _, _, svc, _ = _build_service(monkeypatch, llm, partial_recovery=None)
+    svc.storage = store
+    svc.source_builder = AnalysisSourceBuilder(store, settings=svc.settings, vlm=None)
+    svc.repo.list_active_codes.return_value = []
+    svc.repo.get_profile_revision_snapshot.return_value = {}
+    run_id = uuid4()
+    svc._claim_and_snapshot = MagicMock(return_value=_RunContext(
+        run_id=run_id, person_id=doc.person_id, base_profile_version=1,
+        prompt_version="profile-extract-v26", schema_version="profile-candidate-v1",
+        documents=(doc,), catalog=(), code_catalog_text="",
+    ))
+    svc._persist_reviewing = MagicMock(return_value="REVIEWING")
+    svc._fail_run = MagicMock(side_effect=AssertionError("unexpected failure"))
+    assert svc.run_analysis(run_id) == "REVIEWING"
+    assert "core" in calls and "projects" in calls
+    svc._persist_reviewing.assert_called_once()
+    result = svc._persist_reviewing.call_args.kwargs
+    assert {c.certification_name for c in result["candidate"].certifications} == set(NAMES)
+    assert len(result["candidate"].certifications) == 4
+    assert not result["candidate"].education
+    assert {s.new_value["certification_name"] for s in result["specs"]
+            if s.entity_type == "CERTIFICATION" and s.change_type == "NEW"} == set(NAMES)
+    assert all(s.source_refs for s in result["specs"] if s.entity_type == "CERTIFICATION")
+    assert doc.pages[0].extracted_text == page
     svc._fail_run.assert_not_called()
     svc.db.commit.assert_not_called()
