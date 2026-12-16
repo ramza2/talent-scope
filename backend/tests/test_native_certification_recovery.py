@@ -48,7 +48,10 @@ def _recover(candidate, *, page=VALUE, prompt=None, raw=None, max_refs=5):
         store, doc, page_texts={(DOC, 1): page if prompt is None else prompt},
         max_quote_chars=400,
     )
-    return supplement_native_certifications(candidate, native, max_source_refs=max_refs)
+    return supplement_native_certifications(
+        candidate, native, max_source_refs=max_refs,
+        page_texts={(DOC, 1): page},
+    )
 
 
 def test_recover_missing_three_and_preserve_existing_metadata_and_education():
@@ -163,14 +166,15 @@ def test_native_format_equivalent_confirmed_name_is_review_not_duplicate_new():
     assert len(spec.old_value) == 2
 
 
-@pytest.mark.parametrize("version,extension,count,expected", [
-    ("profile-extract-v26", "pptx", 1, 4),
-    ("profile-extract-v25", "pptx", 1, 1),
-    ("profile-extract-v26", "docx", 1, 1),
-    ("profile-extract-v26", "pptx", 2, 1),
+@pytest.mark.parametrize("version,extension,count,expected,duplicates", [
+    ("profile-extract-v26", "pptx", 1, 4, 1),
+    ("profile-extract-v25", "pptx", 1, 1, 1),
+    ("profile-extract-v26", "docx", 1, 1, 1),
+    ("profile-extract-v26", "pptx", 2, 1, 1),
+    ("profile-extract-v26", "pptx", 1, 4, 3),
 ])
 def test_run_analysis_recovers_before_diff_with_no_provider_or_db_io(
-    version, extension, count, expected,
+    version, extension, count, expected, duplicates,
 ):
     from app.core.config import Settings
     from app.modules.analysis.service import AnalysisService, _RunContext
@@ -199,7 +203,10 @@ def test_run_analysis_recovers_before_diff_with_no_provider_or_db_io(
     ])
     # Fake staged LLM result: only one of four names survived.
     svc._extract_staged_compact_candidate = MagicMock(return_value=ProfileCandidateDocument(
-        certifications=[CertificationCandidate(certification_name=NAMES[0])],
+        certifications=[
+            CertificationCandidate(certification_name=NAMES[0])
+            for _ in range(duplicates)
+        ],
         education=[EducationCandidate(school_name="합성대학교", degree="학사")],
     ))
     svc._persist_reviewing = MagicMock(return_value="REVIEWING")
@@ -268,3 +275,130 @@ def test_v26_real_staged_core_projects_and_native_recovery(monkeypatch):
     assert doc.pages[0].extracted_text == page
     svc._fail_run.assert_not_called()
     svc.db.commit.assert_not_called()
+
+
+def _duplicate(name=NAMES[1], **kwargs):
+    return CertificationCandidate(certification_name=name, **kwargs)
+
+
+def test_native_duplicate_group_replays_observed_counts_and_reindexes():
+    # Synthetic reproduction of counts only; no actual production candidate values.
+    rows = [
+        _duplicate("OTHER A"), _duplicate(), _duplicate("OTHER B"),
+        _duplicate("example  ocp 9i"), _duplicate(),
+    ]
+    candidate = ProfileCandidateDocument(
+        certifications=rows,
+        education=[EducationCandidate(school_name="합성대학교")],
+    )
+    before = candidate.to_storage_dict()
+    out, indexes = _recover(candidate)
+    assert len(out.certifications) == 6
+    assert indexes == frozenset({1, 3, 4, 5})
+    assert out.certifications[0] == rows[0]
+    assert out.certifications[2] == rows[2]
+    assert {out.certifications[i].certification_name for i in indexes} == set(NAMES)
+    assert out.certifications[1].source_refs == [
+        SourceRef(document_id=DOC, page_no=1, quote_text=NAMES[1]),
+    ]
+    assert out.education == candidate.education
+    assert candidate.to_storage_dict() == before
+    assert _recover(out) == (out, indexes)
+
+
+def test_native_duplicate_group_preserves_compatible_metadata_and_all_refs():
+    broad = SourceRef(document_id=DOC, page_no=1, quote_text=VALUE)
+    exact = SourceRef(document_id=DOC, page_no=1, quote_text=NAMES[1])
+    candidate = ProfileCandidateDocument(certifications=[
+        _duplicate(issuer="Example", acquired_date="2020.3.1",
+                   confidence=0.0, source_refs=[broad]),
+        _duplicate(issuer=" example ", acquired_date="2020-03-01",
+                   expiry_date="2025-03", confidence=0.7, source_refs=[exact, broad]),
+        _duplicate(),
+    ])
+    out, indexes = _recover(candidate)
+    assert len(out.certifications) == 4 and indexes == frozenset(range(4))
+    row = out.certifications[0]
+    assert row.certification_name == NAMES[1]
+    assert row.issuer == "Example" and row.acquired_date == "2020.3.1"
+    assert row.expiry_date == "2025-03" and row.confidence == 0.7
+    assert row.source_refs == [broad, exact]
+
+
+@pytest.mark.parametrize("field,a,b", [
+    ("issuer", "A", "B"),
+    ("acquired_date", "2015-03", "2025-03"),
+    ("expiry_date", "2020-01", "2021-01"),
+    ("acquired_date", "2020", "2020-03"),
+    ("acquired_date", "2020-02-30", "2020-02-30"),
+    ("expiry_date", "2020-abc", "2020-abc"),
+])
+def test_native_duplicate_group_conflict_is_atomic(field, a, b):
+    # Empty metadata must not bridge conflicting histories.
+    rows = [_duplicate(**{field: a}), _duplicate(), _duplicate(**{field: b})]
+    candidate = ProfileCandidateDocument(certifications=rows)
+    out, indexes = _recover(candidate)
+    assert out.certifications[:3] == rows
+    assert indexes == frozenset({3, 4, 5})
+    assert len(out.certifications) == 6
+
+
+@pytest.mark.parametrize("ref", [
+    SourceRef(document_id=DOC, page_no=2, quote_text=NAMES[1]),
+    SourceRef(document_id=DOC, page_no=1, quote_text=NAMES[0]),
+    SourceRef(document_id="other", page_no=1, quote_text=NAMES[1]),
+    SourceRef(document_id=DOC, page_no=1, quote_text="not in source"),
+    SourceRef(document_id=DOC, page_no=1, quote_text=None),
+])
+def test_native_duplicate_group_preserves_independent_or_unverified_refs(ref):
+    rows = [_duplicate(source_refs=[ref]), _duplicate()]
+    candidate = ProfileCandidateDocument(certifications=rows)
+    out, indexes = _recover(candidate)
+    assert out.certifications[:2] == rows
+    assert indexes == frozenset({2, 3, 4})
+
+
+def test_native_duplicate_group_repeated_page_anchor_is_not_guessed():
+    rows = [_duplicate(), _duplicate()]
+    candidate = ProfileCandidateDocument(certifications=rows)
+    out, indexes = _recover(candidate, page=VALUE + "\n" + NAMES[1])
+    assert out.certifications[:2] == rows
+    assert indexes == frozenset({2, 3, 4})
+
+
+def test_native_duplicate_group_multiple_cells_are_not_guessed():
+    raw = package({1: slide(table(
+        [cell("자격증"), cell(NAMES[1])],
+        [cell("자격증"), cell(NAMES[1])],
+    ))})
+    candidate = ProfileCandidateDocument(certifications=[_duplicate(), _duplicate()])
+    assert _recover(candidate, raw=raw, page=NAMES[1]) == (candidate, frozenset())
+
+
+def test_native_duplicate_group_reference_budget_is_atomic():
+    broad = SourceRef(document_id=DOC, page_no=1, quote_text=VALUE)
+    rows = [_duplicate(source_refs=[broad]), _duplicate()]
+    candidate = ProfileCandidateDocument(certifications=rows)
+    out, indexes = _recover(candidate, max_refs=1)
+    assert out.certifications[:2] == rows
+    assert indexes == frozenset({2, 3, 4})
+
+
+def test_native_duplicate_group_missing_page_scope_preserves_candidates():
+    store, doc = _fixture()
+    native = load_native_certifications(
+        store, doc, page_texts={(DOC, 1): VALUE}, max_quote_chars=400,
+    )
+    rows = [_duplicate(), _duplicate()]
+    out, indexes = supplement_native_certifications(
+        ProfileCandidateDocument(certifications=rows), native, max_source_refs=5,
+    )
+    assert out.certifications[:2] == rows
+    assert indexes == frozenset({2, 3, 4})
+
+
+def test_native_duplicate_group_preserves_zero_confidence():
+    out, _ = _recover(ProfileCandidateDocument(certifications=[
+        _duplicate(confidence=0.0), _duplicate(),
+    ]))
+    assert out.certifications[0].confidence == 0.0

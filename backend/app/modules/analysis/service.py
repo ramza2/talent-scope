@@ -1148,11 +1148,16 @@ class AnalysisService:
                         candidate,
                         native_certifications,
                         max_source_refs=int(self.settings.analysis_max_source_refs),
+                        page_texts={
+                            (str(claimed.documents[0].id), page.page_no): page.extracted_text or ""
+                            for page in claimed.documents[0].pages
+                        },
                     )
                     logger.info(
                         "analysis native pptx certifications run_id=%s "
-                        "native_rows=%s supported=%s added=%s",
+                        "native_rows=%s supported=%s before=%s after=%s net_delta=%s",
                         run_id, len(native_certifications), len(native_cert_indexes),
+                        before_count, len(candidate.certifications),
                         len(candidate.certifications) - before_count,
                     )
                 specs = build_diffs(candidate, base_snap)
