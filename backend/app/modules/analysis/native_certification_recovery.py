@@ -6,8 +6,10 @@ a recovered name. No confirmed profile facts are used as candidate inputs.
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Mapping
+from datetime import date
 from uuid import UUID
 
 from app.ai.schemas.profile_candidate import (
@@ -84,18 +86,86 @@ def load_native_certifications(
     )
 
 
+def _date_identity(value: str) -> tuple[int, int | None, int | None] | None:
+    """Compare calendar dates without inferring missing precision or accepting junk."""
+    match = re.fullmatch(r"(\d{4})(?:[-./](\d{1,2})(?:[-./](\d{1,2}))?)?", value)
+    if not match:
+        return None
+    year, month, day = (int(part) if part is not None else None for part in match.groups())
+    try:
+        date(year, month if month is not None else 1, day if day is not None else 1)
+    except ValueError:
+        return None
+    return year, month, day
+
+
+def _merge_native_group(
+    group: list[CertificationCandidate],
+    row: NativeCertification,
+    ref: SourceRef,
+    *,
+    page_texts: Mapping[tuple[str, int], str] | None,
+    max_source_refs: int,
+) -> CertificationCandidate | None:
+    """Merge only a whole group anchored to one literal source occurrence."""
+    page = (page_texts or {}).get((row.document_id, row.page_no), "")
+    pattern = r"(?<!\w)" + r"\s+".join(
+        re.escape(word) for word in row.certification_name.split()
+    ) + r"(?!\w)"
+    anchors = list(re.finditer(pattern, page, re.IGNORECASE))
+    if len(anchors) != 1 or anchors[0].group() != row.quote_text:
+        return None
+    start, end = anchors[0].span()
+
+    refs: list[SourceRef] = []
+    for candidate in group:
+        for prior in candidate.source_refs:
+            quote = (prior.quote_text or "").strip()
+            if (prior.document_id != row.document_id or prior.page_no != row.page_no
+                    or not quote):
+                return None
+            offset = page.find(quote)
+            if offset < 0 or not (offset <= start and end <= offset + len(quote)):
+                return None
+            if prior not in refs:
+                refs.append(prior)
+    if ref not in refs:
+        refs.append(ref)
+    if len(refs) > max_source_refs:
+        return None
+
+    updates: dict[str, object] = {
+        "certification_name": row.certification_name,
+        "source_refs": refs,
+        "confidence": max((c.confidence for c in group if c.confidence is not None), default=None),
+    }
+    for field in ("issuer", "acquired_date", "expiry_date"):
+        values = [value for c in group if (value := getattr(c, field)) and value.strip()]
+        if not values:
+            continue
+        if field == "issuer":
+            keys = {certification_name_key(value) for value in values}
+        else:
+            keys = {_date_identity(value.strip()) for value in values}
+        # Whole-group agreement: an undated row cannot bridge conflicting dates.
+        if len(keys) != 1 or None in keys:
+            return None
+        updates[field] = values[0]
+    return group[0].model_copy(update=updates)
+
+
 def supplement_native_certifications(
     candidate: ProfileCandidateDocument,
     native: tuple[NativeCertification, ...],
     *,
     max_source_refs: int,
+    page_texts: Mapping[tuple[str, int], str] | None = None,
 ) -> tuple[ProfileCandidateDocument, frozenset[int]]:
-    """Return candidate and indexes of rows actually supported by native cells.
+    """Recover missing names and merge only unambiguous native-backed duplicates.
 
-    Preserve unrelated LLM rows and all existing metadata. Multiple native
-    occurrences or multiple LLM rows with the same key are ambiguous: do not
-    guess identity or append another candidate. No fuzzy aliases or renewal
-    inference. Existing Guard is applied before this supplement.
+    Preserve unrelated rows and conflicting or independently evidenced histories.
+    For duplicate groups, page_texts must be the original claimed parser text.
+    Return indexes in the final candidate, after all removals and additions.
     """
     if not native or max_source_refs < 1:
         return candidate, frozenset()
@@ -107,6 +177,7 @@ def supplement_native_certifications(
 
     certs = list(candidate.certifications)
     touched: set[int] = set()
+    removed: set[int] = set()
     for key, rows in by_key.items():
         if len(rows) != 1:
             continue
@@ -115,12 +186,20 @@ def supplement_native_certifications(
             i for i, cert in enumerate(certs)
             if certification_name_key(cert.certification_name or "") == key
         ]
-        if len(matches) > 1:
-            continue
         ref = SourceRef(
             document_id=row.document_id, page_no=row.page_no,
             quote_text=row.quote_text,
         )
+        if len(matches) > 1:
+            merged = _merge_native_group(
+                [certs[i] for i in matches], row, ref,
+                page_texts=page_texts, max_source_refs=max_source_refs,
+            )
+            if merged is not None:
+                certs[matches[0]] = merged
+                touched.add(matches[0])
+                removed.update(matches[1:])
+            continue
         if not matches:
             touched.add(len(certs))
             certs.append(CertificationCandidate(
@@ -143,9 +222,19 @@ def supplement_native_certifications(
         })
         touched.add(idx)
 
-    if certs == candidate.certifications:
-        return candidate, frozenset(touched)
-    return candidate.model_copy(update={"certifications": certs}), frozenset(touched)
+    final: list[CertificationCandidate] = []
+    final_indexes: set[int] = set()
+    for idx, cert in enumerate(certs):
+        if idx in removed:
+            continue
+        if idx in touched:
+            final_indexes.add(len(final))
+        final.append(cert)
+    if removed:
+        logger.info("analysis native pptx certification duplicates merged=%s", len(removed))
+    if final == candidate.certifications:
+        return candidate, frozenset(final_indexes)
+    return candidate.model_copy(update={"certifications": final}), frozenset(final_indexes)
 
 
 def guard_native_certification_new_diffs(
