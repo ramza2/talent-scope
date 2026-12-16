@@ -24,7 +24,7 @@ from app.modules.evidence.materializer import _validate_source_ref
 from app.storage.memory import MemoryObjectStorage
 
 # Shared synthetic-only fixture from B1.
-from test_pptx_native_certifications import (
+from tests.test_pptx_native_certifications import (
     DOC, NAMES, VALUE, cell, package, simple, slide, table,
 )
 
@@ -222,7 +222,7 @@ def test_v26_real_staged_core_projects_and_native_recovery(monkeypatch):
     """Actual compact extraction with a scripted LLM and real source builder."""
     from app.modules.analysis.service import _RunContext
     from app.modules.analysis.source_builder import AnalysisSourceBuilder
-    from test_project_partial_v42_service import _ScriptedLLM, _build_service
+    from tests.test_project_partial_v42_service import _ScriptedLLM, _build_service
 
     page = "자 격 증\n" + VALUE + "\n수행프로젝트\n합성 시스템 운영"
     store, doc = _fixture(page=page)
