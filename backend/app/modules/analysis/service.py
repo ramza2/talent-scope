@@ -23,6 +23,7 @@ from app.ai.prompts.profile_extract import (
     SOURCE_FIRST_V32_PROMPT_VERSION,
     V25_CORE_PIPELINE_PROMPT_VERSIONS,
     V25_PROFILE_PROMPT_VERSION,
+    V26_PROFILE_PROMPT_VERSION,
     current_profile_prompt,
     resolve_profile_prompt,
 )
@@ -108,6 +109,11 @@ from app.modules.analysis.diff_evidence import (
 from app.modules.analysis.diff_engine import DiffSpec, build_diffs
 from app.modules.analysis.normalize import normalize_candidate
 from app.modules.analysis.repository import AnalysisRepository
+from app.modules.analysis.native_certification_recovery import (
+    guard_native_certification_new_diffs,
+    load_native_certifications,
+    supplement_native_certifications,
+)
 from app.modules.analysis.project_partial import ProjectPartialRecovery
 from app.modules.analysis.docx_native_project_authority import (
     NativeDocxProjectAuthority,
@@ -1123,7 +1129,37 @@ class AnalysisService:
                         source_char_count=source_char_count,
                     ):
                         raise InsufficientCandidateError()
+                native_cert_indexes: frozenset[int] = frozenset()
+                # v26 single-PPTX only. Historical prompts and multi-document
+                # identity/renewal ambiguity retain their existing behavior.
+                if (
+                    claimed.prompt_version == V26_PROFILE_PROMPT_VERSION
+                    and len(claimed.documents) == 1
+                    and (claimed.documents[0].extension or "").lower().strip() == "pptx"
+                ):
+                    native_certifications = load_native_certifications(
+                        self.storage,
+                        claimed.documents[0],
+                        page_texts=prompt_source.page_texts,
+                        max_quote_chars=int(self.settings.analysis_max_quote_chars),
+                    )
+                    before_count = len(candidate.certifications)
+                    candidate, native_cert_indexes = supplement_native_certifications(
+                        candidate,
+                        native_certifications,
+                        max_source_refs=int(self.settings.analysis_max_source_refs),
+                    )
+                    logger.info(
+                        "analysis native pptx certifications run_id=%s "
+                        "native_rows=%s supported=%s added=%s",
+                        run_id, len(native_certifications), len(native_cert_indexes),
+                        len(candidate.certifications) - before_count,
+                    )
                 specs = build_diffs(candidate, base_snap)
+                if native_cert_indexes:
+                    guard_native_certification_new_diffs(
+                        specs, candidate, native_cert_indexes, base_snap,
+                    )
                 if native_docx_authority is not None:
                     review_paths = {
                         f"projects[{i}]" for i in native_docx_authority.review_indexes()
