@@ -24,6 +24,7 @@ from app.db.models.analysis import AnalysisRun
 from app.db.models.person import PersonProfile
 from app.modules.analysis.candidate_quality_guards import apply_candidate_quality_guards
 from app.modules.analysis.diff_engine import DiffSpec, build_diffs
+from app.modules.analysis.native_certification_recovery import is_native_certification_review_only
 from app.modules.analysis.repository import AnalysisRepository
 
 
@@ -207,6 +208,12 @@ def compute_guard_refresh(
 
     specs: list[DiffSpec] = []
     if changed:
+        # This legacy refresh rebuilds all diffs without native cell authority.
+        # Never remove a review-only protection or merge its competing rows.
+        if any(is_native_certification_review_only(diff) for diff in diffs):
+            raise AnalysisStateConflictError(
+                "중복 자격 보호가 적용된 분석은 Guard 새로고침으로 변경할 수 없습니다."
+            )
         specs = build_diffs(after_candidate, base_snapshot)
 
     return GuardRefreshComputation(

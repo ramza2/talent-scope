@@ -1130,6 +1130,7 @@ class AnalysisService:
                     ):
                         raise InsufficientCandidateError()
                 native_cert_indexes: frozenset[int] = frozenset()
+                native_certifications = ()
                 # v26 single-PPTX only. Historical prompts and multi-document
                 # identity/renewal ambiguity retain their existing behavior.
                 if (
@@ -1161,9 +1162,10 @@ class AnalysisService:
                         len(candidate.certifications) - before_count,
                     )
                 specs = build_diffs(candidate, base_snap)
-                if native_cert_indexes:
+                if native_certifications:
                     guard_native_certification_new_diffs(
                         specs, candidate, native_cert_indexes, base_snap,
+                        native=native_certifications,
                     )
                 if native_docx_authority is not None:
                     review_paths = {
