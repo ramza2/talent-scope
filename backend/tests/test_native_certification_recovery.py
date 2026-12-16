@@ -13,7 +13,9 @@ from app.ai.schemas.profile_candidate import (
 )
 from app.modules.analysis.diff_engine import build_diffs
 from app.modules.analysis.native_certification_recovery import (
+    NATIVE_CERTIFICATION_REVIEW_ONLY,
     guard_native_certification_new_diffs,
+    is_native_certification_review_only,
     load_native_certifications,
     supplement_native_certifications,
 )
@@ -402,3 +404,222 @@ def test_native_duplicate_group_preserves_zero_confidence():
         _duplicate(confidence=0.0), _duplicate(),
     ]))
     assert out.certifications[0].confidence == 0.0
+
+
+def _v49_guarded(candidate, base, *, raw=None, page=VALUE):
+    store, doc = _fixture(raw=raw, page=page)
+    native = load_native_certifications(
+        store, doc, page_texts={(DOC, 1): page}, max_quote_chars=400,
+    )
+    out, indexes = supplement_native_certifications(
+        candidate, native, max_source_refs=5, page_texts={(DOC, 1): page},
+    )
+    specs = build_diffs(out, base)
+    guard_native_certification_new_diffs(specs, out, indexes, base, native=native)
+    return out, specs
+
+
+@pytest.mark.parametrize("with_existing", [False, True])
+def test_v49_ambiguous_group_replaces_root_and_field_diffs(with_existing):
+    # Distinct acquisitions must remain visible, but may not auto-create or
+    # compete for the same target. Unrelated candidates are not restricted.
+    ref = SourceRef(document_id=DOC, page_no=1, quote_text=NAMES[1])
+    rows = [
+        _duplicate(acquired_date="2010-01", expiry_date="2015-01", source_refs=[ref]),
+        _duplicate(acquired_date="2020-01", source_refs=[ref]),
+        _duplicate("OTHER"),
+    ]
+    base = {"certifications": [
+        {"id": str(uuid4()), "certification_name": NAMES[1],
+         "acquired_date": "2010-01", "expiry_date": None}
+    ] if with_existing else []}
+    candidate = ProfileCandidateDocument(certifications=rows)
+    out, specs = _v49_guarded(candidate, base)
+    assert out.certifications[:3] == rows
+    protected = [s for s in specs if is_native_certification_review_only(s)]
+    assert {s.candidate_path for s in protected} == {
+        "certifications[0]", "certifications[1]",
+    }
+    assert all(s.change_type == "REVIEW" and s.existing_target_id is None
+               and s.field_name is None and s.review_status == "PENDING"
+               for s in protected)
+    assert len([s for s in specs if s.entity_type == "CERTIFICATION"
+                and (s.candidate_path or "").split(".", 1)[0] in {
+                    "certifications[0]", "certifications[1]",
+                }]) == 2
+    assert all(s.to_persist_dict()["new_value"]["source_refs"] ==
+               [ref.model_dump(mode="json")] for s in protected)
+    other = next(s for s in specs if s.candidate_path == "certifications[2]")
+    assert other.change_type == "NEW"
+    assert not is_native_certification_review_only(other)
+
+
+def test_v49_ambiguous_group_protected_without_any_supported_indexes():
+    raw = package({1: slide(table(
+        [cell("자격증"), cell(NAMES[1])],
+        [cell("자격증"), cell(NAMES[1])],
+    ))})
+    candidate = ProfileCandidateDocument(certifications=[_duplicate(), _duplicate()])
+    out, specs = _v49_guarded(candidate, {}, raw=raw, page=NAMES[1])
+    assert out == candidate
+    assert len(specs) == 2
+    assert all(is_native_certification_review_only(s) for s in specs)
+
+
+def test_v49_unique_merged_group_diff_ids_and_literal_evidence_reindexed():
+    candidate = ProfileCandidateDocument(certifications=[
+        _duplicate("OTHER"), _duplicate(), _duplicate("example  ocp 9i"),
+        _duplicate(),
+    ])
+    ids = {name: uuid4() for name in NAMES}
+    base = {"certifications": [
+        {"id": str(ids[name]), "certification_name": name} for name in NAMES
+    ]}
+    out, specs = _v49_guarded(candidate, base)
+    assert len(out.certifications) == 5
+    by_path = {s.candidate_path: s for s in specs if s.entity_type == "CERTIFICATION"}
+    page = SimpleNamespace(id=uuid4(), extracted_text=VALUE, extraction_method="TEXT_PARSER")
+    repo = MagicMock()
+    repo.get_page.return_value = page
+    for i, cert in enumerate(out.certifications):
+        spec = by_path[f"certifications[{i}]"]
+        if cert.certification_name not in ids:
+            assert spec.change_type == "NEW"
+            continue
+        assert spec.existing_target_id == ids[cert.certification_name]
+        assert spec.change_type == "SAME"
+        assert not is_native_certification_review_only(spec)
+        refs = spec.to_persist_dict()["new_value"]["source_refs"]
+        assert len(refs) == 1
+        verified = _validate_source_ref(
+            repo, ref=refs[0], allowed_docs={UUID(DOC)}, page_cache={},
+        )
+        assert verified is not None
+        assert VALUE[verified["char_start"]:verified["char_end"]] == cert.certification_name
+
+
+@pytest.mark.parametrize("field,left,right", [
+    ("issuer", "Issuer A", "Issuer B"),
+    ("acquired_date", "2020-03", "2010-03"),
+    ("expiry_date", "2025-03", "2030-03"),
+])
+def test_v49_name_fallback_never_binds_conflicting_metadata(field, left, right):
+    candidate = ProfileCandidateDocument(certifications=[_duplicate(**{field: left})])
+    base = {"certifications": [
+        {"id": str(uuid4()), "certification_name": "example  ocp 9i", field: right},
+    ]}
+    _, specs = _v49_guarded(candidate, base)
+    spec = next(s for s in specs if s.candidate_path == "certifications[0]")
+    assert spec.change_type == "REVIEW" and spec.existing_target_id is None
+    assert is_native_certification_review_only(spec)
+
+
+def test_v49_multiple_confirmed_names_block_even_an_exact_key():
+    candidate = ProfileCandidateDocument(certifications=[_duplicate()])
+    base = {"certifications": [
+        {"id": str(uuid4()), "certification_name": NAMES[1]},
+        {"id": str(uuid4()), "certification_name": "example  ocp 9i",
+         "acquired_date": "2020-03"},
+    ]}
+    _, specs = _v49_guarded(candidate, base)
+    spec = next(s for s in specs if s.candidate_path == "certifications[0]")
+    assert spec.change_type == "REVIEW" and spec.existing_target_id is None
+    assert len(spec.old_value) == 2
+    assert is_native_certification_review_only(spec)
+
+
+def _v49_review_diff(status, *, protected=True):
+    return SimpleNamespace(
+        id=uuid4(), entity_type="CERTIFICATION", candidate_path="certifications[0]",
+        existing_target_id=None, field_name=None, change_type="REVIEW",
+        review_status=status, new_value={
+            "certification_name": NAMES[1],
+            **({NATIVE_CERTIFICATION_REVIEW_ONLY: True} if protected else {}),
+        },
+        # A MODIFIED client cannot delete server protection through decided_value.
+        decided_value={"certification_name": "Changed"} if status == "MODIFIED" else None,
+    )
+
+
+@pytest.mark.parametrize("status", ["ACCEPTED", "MODIFIED"])
+def test_v49_confirm_strict_rejects_review_only_before_any_profile_mutation(monkeypatch, status):
+    from app.core.exceptions import ConfirmValidationError
+    from app.modules.analysis import confirm
+
+    db = MagicMock()
+    repo = MagicMock()
+    repo.get_run.return_value = SimpleNamespace(id=uuid4(), status="REVIEWING")
+    repo.list_diffs.return_value = [_v49_review_diff(status)]
+    monkeypatch.setattr(confirm, "AnalysisRepository", lambda _db: repo)
+    with pytest.raises(ConfirmValidationError, match="자동 확정할 수 없습니다"):
+        confirm.confirm_analysis_run(
+            db, analysis_id=uuid4(), expected_profile_version=1, actor_user_id=uuid4(),
+        )
+    repo.get_person.assert_not_called()
+    repo.get_profile.assert_not_called()
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+
+
+def test_v49_simple_confirm_skips_protected_only_and_does_not_register_evidence():
+    from datetime import UTC, datetime
+    from app.modules.analysis.confirm import _ConfirmContext
+
+    db = MagicMock()
+    career = MagicMock()
+    career.create_certification.return_value = SimpleNamespace(id=uuid4())
+    ctx = _ConfirmContext(
+        db=db, run=MagicMock(), person_id=uuid4(), profile=MagicMock(),
+        people_repo=MagicMock(), career_repo=career, project_repo=MagicMock(),
+        analysis_repo=MagicMock(), now=datetime.now(UTC),
+    )
+    first = _v49_review_diff("ACCEPTED")
+    second = _v49_review_diff("MODIFIED")
+    second.candidate_path = "certifications[1]"
+    safe = _v49_review_diff("ACCEPTED", protected=False)
+    safe.candidate_path = "certifications[2]"
+    safe.change_type = "NEW"
+    safe.new_value = {"certification_name": "OTHER"}
+    ctx.apply_all([first, second, safe], skip_invalid_values=True)
+    assert ctx.skipped_diff_ids == {first.id, second.id}
+    assert ctx.applied.get(first.id) is None and ctx.applied.get(second.id) is None
+    assert ctx.applied.get(safe.id) is not None
+    career.create_certification.assert_called_once_with(
+        ctx.person_id, certification_name="OTHER", source_type="AI_CONFIRMED",
+    )
+    career.touch_certification.assert_not_called()
+
+
+def test_v49_rejected_review_only_never_creates_or_links():
+    from datetime import UTC, datetime
+    from app.modules.analysis.confirm import _ConfirmContext
+    from app.modules.evidence.materializer import should_create_evidence_link
+
+    career = MagicMock()
+    ctx = _ConfirmContext(
+        db=MagicMock(), run=MagicMock(), person_id=uuid4(), profile=MagicMock(),
+        people_repo=MagicMock(), career_repo=career, project_repo=MagicMock(),
+        analysis_repo=MagicMock(), now=datetime.now(UTC),
+    )
+    diff = _v49_review_diff("REJECTED")
+    ctx.apply_all([diff])
+    assert not should_create_evidence_link(diff)
+    assert ctx.applied.get(diff.id) is None
+    assert not ctx.skipped_diff_ids
+    career.create_certification.assert_not_called()
+
+
+def test_v49_guard_refresh_cannot_erase_review_only_marker(monkeypatch):
+    from app.core.exceptions import AnalysisStateConflictError
+    from app.modules.analysis import guard_refresh
+
+    original = ProfileCandidateDocument(certifications=[_duplicate(), _duplicate()])
+    changed = ProfileCandidateDocument(certifications=[_duplicate()])
+    run = SimpleNamespace(candidate_json=original.to_storage_dict(), id=uuid4())
+    repo = MagicMock()
+    repo.list_diffs.return_value = [_v49_review_diff("PENDING")]
+    monkeypatch.setattr(guard_refresh, "load_page_context", lambda *_: ({}, {}))
+    monkeypatch.setattr(guard_refresh, "apply_candidate_quality_guards", lambda *_, **__: changed)
+    with pytest.raises(AnalysisStateConflictError, match="중복 자격 보호"):
+        guard_refresh.compute_guard_refresh(repo, run, base_snapshot={})
+    repo.replace_diffs.assert_not_called()

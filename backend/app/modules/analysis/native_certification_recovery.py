@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 from app.ai.schemas.profile_candidate import (
@@ -17,6 +18,7 @@ from app.ai.schemas.profile_candidate import (
     ProfileCandidateDocument,
     SourceRef,
 )
+from app.modules.analysis.confirm_dates import parse_partial_date
 from app.modules.analysis.diff_engine import DiffSpec
 from app.modules.analysis.pptx_native_certifications import (
     NativeCertification,
@@ -28,6 +30,10 @@ from app.storage.base import ObjectStorage
 
 logger = logging.getLogger(__name__)
 _MAX_ORIGINAL_BYTES = 32 * 1024 * 1024
+
+# Server-owned marker in Diff.new_value, not a field accepted from the LLM
+# candidate schema or a user's decided_value. No migration is required.
+NATIVE_CERTIFICATION_REVIEW_ONLY = "native_certification_review_only"
 
 
 def load_native_certifications(
@@ -237,45 +243,141 @@ def supplement_native_certifications(
     return candidate.model_copy(update={"certifications": final}), frozenset(final_indexes)
 
 
+def is_native_certification_review_only(diff: Any) -> bool:
+    """A protected Diff is informational until resolved outside AI Confirm."""
+    value = getattr(diff, "new_value", None)
+    return (
+        diff.entity_type == "CERTIFICATION"
+        and isinstance(value, dict)
+        and value.get(NATIVE_CERTIFICATION_REVIEW_ONLY) is True
+    )
+
+
+def _native_target_metadata_compatible(
+    candidate: CertificationCandidate, existing: Mapping[str, Any],
+) -> bool:
+    """Do not bind a formatting-only match to a competing acquisition."""
+    left_issuer = certification_name_key(candidate.issuer or "")
+    right_issuer = certification_name_key(str(existing.get("issuer") or ""))
+    if left_issuer and right_issuer and left_issuer != right_issuer:
+        return False
+    for field in ("acquired_date", "expiry_date"):
+        left, right = getattr(candidate, field), existing.get(field)
+        if not str(left or "").strip() or not str(right or "").strip():
+            continue
+        try:
+            # Deliberately conservative: unlike fuzzy similarity, different
+            # precision does not establish identity for a name-only fallback.
+            if parse_partial_date(left) != parse_partial_date(right):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def guard_native_certification_new_diffs(
     specs: list[DiffSpec],
     candidate: ProfileCandidateDocument,
     native_indexes: frozenset[int],
     base_snapshot: dict,
+    *,
+    native: tuple[NativeCertification, ...] = (),
 ) -> None:
-    """Avoid NEW for a native-backed name with a formatting-equivalent target.
+    """Protect native-scoped ambiguous candidate/target groups before review.
 
-    Keep the ordinary exact-key Diff behavior for all other rows. Do not
-    choose between competing confirmed renewals/issuers; route them to review.
+    A remaining same-name group may contain genuine renewals or conflicting
+    extraction. Keep every candidate, but replace its possibly mutating field
+    diffs with one review-only root per candidate. REVIEW by itself is not a
+    safety boundary: Confirm otherwise creates rows for targetless REVIEW.
+    Non-native names and ordinary unique exact matches retain their behavior.
     """
-    paths = {
-        f"certifications[{i}]": certification_name_key(
-            candidate.certifications[i].certification_name or ""
-        )
+    certs = candidate.certifications
+    keys = {
+        certification_name_key(row.certification_name)
+        for row in native
+    } | {
+        certification_name_key(certs[i].certification_name or "")
         for i in native_indexes
     }
+    keys.discard("")
+    groups: dict[str, list[int]] = defaultdict(list)
+    for i, row in enumerate(certs):
+        key = certification_name_key(row.certification_name or "")
+        if key in keys:
+            groups[key].append(i)
+
     existing = base_snapshot.get("certifications") or []
-    for spec in specs:
-        if (
-            spec.entity_type != "CERTIFICATION"
-            or spec.change_type != "NEW"
-            or spec.field_name is not None
-            or spec.candidate_path not in paths
-        ):
-            continue
-        key = paths[spec.candidate_path]
+    blocked: dict[str, DiffSpec] = {}
+    for key, indexes in groups.items():
         matches = [
             row for row in existing
-            if isinstance(row, dict) and key and certification_name_key(
+            if isinstance(row, dict) and certification_name_key(
                 str(row.get("certification_name") or "")
             ) == key
         ]
-        if not matches:
-            continue
-        spec.change_type = "REVIEW"
-        spec.old_value = matches[0] if len(matches) == 1 else matches
-        if len(matches) == 1:
-            try:
-                spec.existing_target_id = UUID(str(matches[0].get("id")))
-            except (TypeError, ValueError):
-                spec.existing_target_id = None
+        ambiguous = len(indexes) > 1 or len(matches) > 1
+
+        for i in indexes:
+            row = certs[i]
+            path = f"certifications[{i}]"
+            root_specs = [
+                spec for spec in specs
+                if spec.entity_type == "CERTIFICATION"
+                and spec.candidate_path == path
+                and spec.field_name is None
+            ]
+            # Name-only fallback from V48, but do not invent an association
+            # when the row is not native-supported or the metadata conflicts.
+            if not ambiguous and len(matches) == 1:
+                for spec in root_specs:
+                    if spec.change_type not in {"NEW", "REVIEW"}:
+                        continue
+                    if spec.existing_target_id is not None:
+                        continue
+                    if (
+                        i not in native_indexes
+                        or not _native_target_metadata_compatible(row, matches[0])
+                    ):
+                        ambiguous = True
+                        break
+                    try:
+                        target_id = UUID(str(matches[0].get("id")))
+                    except (TypeError, ValueError):
+                        ambiguous = True
+                        break
+                    spec.change_type = "REVIEW"
+                    spec.old_value = matches[0]
+                    spec.existing_target_id = target_id
+
+            if ambiguous:
+                refs = [ref.model_dump(mode="json") for ref in row.source_refs]
+                blocked[path] = DiffSpec(
+                    entity_type="CERTIFICATION",
+                    candidate_path=path,
+                    change_type="REVIEW",
+                    old_value=matches[0] if len(matches) == 1 else matches or None,
+                    new_value={
+                        **row.model_dump(mode="json"),
+                        NATIVE_CERTIFICATION_REVIEW_ONLY: True,
+                    },
+                    confidence=row.confidence,
+                    source_refs=refs,
+                )
+
+    if not blocked:
+        return
+    # Remove all root/field diffs for the protected candidate, including SAME:
+    # otherwise Confirm/Evidence can still associate a competing candidate.
+    output: list[DiffSpec] = []
+    emitted: set[str] = set()
+    for spec in specs:
+        path = (spec.candidate_path or "").split(".", 1)[0]
+        if spec.entity_type == "CERTIFICATION" and path in blocked:
+            if path not in emitted:
+                output.append(blocked[path])
+                emitted.add(path)
+        else:
+            output.append(spec)
+    output.extend(spec for path, spec in blocked.items() if path not in emitted)
+    specs[:] = output
+    logger.info("analysis native pptx certification review_only=%s", len(blocked))

@@ -47,6 +47,7 @@ from app.modules.analysis.confirm_dates import (
     normalize_confirmed_date,
 )
 from app.modules.analysis.employment_field_quality import employment_department_issue
+from app.modules.analysis.native_certification_recovery import is_native_certification_review_only
 from app.modules.analysis.repository import AnalysisRepository
 from app.modules.analysis.schemas import ConfirmAnalysisResponseData
 from app.modules.career.repository import CareerRepository
@@ -620,6 +621,8 @@ def confirm_analysis_run(
         _assert_project_parent_consistency(diffs)
         _prevalidate_confirm_dates(diffs)
         _prevalidate_confirm_employment_departments(diffs)
+        for diff in diffs:
+            _assert_native_certification_review_applicable(diff)
     # Explicit simple-review mode skips invalid individual diffs in savepoints;
     # the legacy API remains strict unless the caller opts into that mode.
 
@@ -845,6 +848,20 @@ def _assert_review_complete(diffs: list[AnalysisDiffItem]) -> None:
         )
 
 
+def _assert_native_certification_review_applicable(diff: AnalysisDiffItem) -> None:
+    if (
+        diff.review_status in _MUTABLE_CONFIRM_STATUSES
+        and is_native_certification_review_only(diff)
+    ):
+        # The original server-owned Diff marker is authoritative even for
+        # MODIFIED; removing it from decided_value cannot bypass the guard.
+        raise ConfirmValidationError(
+            "중복 또는 별도 취득 이력의 자격은 자동 확정할 수 없습니다. "
+            "반려 후 인력 상세 화면에서 확인·수정해 주세요: "
+            f"{diff.candidate_path}"
+        )
+
+
 def _assert_project_parent_consistency(diffs: list[AnalysisDiffItem]) -> None:
     rejected: set[int] = set()
     for diff in diffs:
@@ -1032,6 +1049,7 @@ class _ConfirmContext:
     def _apply_one(self, diff: AnalysisDiffItem) -> None:
         if diff.review_status in {"REJECTED", "SAME", "PENDING"}:
             return
+        _assert_native_certification_review_applicable(diff)
         entity = diff.entity_type
         if entity == "PROFILE":
             self._apply_profile(diff)
