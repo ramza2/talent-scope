@@ -220,3 +220,31 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  isolated-pipe:
+    name: E3D synthetic docker exec (no network)
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/v49-e3d-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run E3D offline regressions and disposable Docker pipe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker pull python:3.12-slim
+          image="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
+          cid="$(docker create --pull never --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 --log-driver none \
+            --pids-limit 32 --memory 128m --cpus 1 --label v49.e3d.test=synthetic \
+            --entrypoint python "$image" -B -c 'import time; time.sleep(180)')"
+          [[ "$cid" =~ ^[a-f0-9]{64}$ ]]
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker start "$cid"
+          export E3D_FIXTURE_ID="$cid"
+          python -B -m unittest discover -v -s scripts -p 'test_v49e3d*.py'
