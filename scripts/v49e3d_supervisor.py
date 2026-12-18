@@ -143,10 +143,27 @@ def main():
         guard.MarkerBinding(out / "e1-execution-consumed").check()
         print("E3D_R3R1_HISTORY: VERIFIED (observations only)")
         return
-    expected, source, io = context(tmp, worker, redis)
+    shared = mode.startswith("shared-")
+    if shared:
+        import v49e3d_shared as admission
+        mode = mode.removeprefix("shared-")
+        require(mode in admission.STAGES, "SHARED_MODE")
+        require((cid == "-" if mode == "early" else guard.HEX64.fullmatch(cid))
+                and (mode == "handoff" or not extra), "SHARED_ARGUMENTS")
+        require(sha((tmp / "runner.py").read_bytes()) == RUNNER_SHA, "E2_RUNNER_CHANGED")
+        key = None if mode == "early" else json.loads(
+            (tmp / "input.json").read_bytes())["modelops_client_key"]
+        result = admission.transition(tmp, mode, worker, redis, key_hash, out, key)
+        if mode != "handoff":
+            return
+        state, source, io = result
+        expected = state["identity"]
+    else:
+        expected, source, io = context(tmp, worker, redis)
     original = (tmp / "runner.py").read_bytes()
     require(sha(original) == RUNNER_SHA, "E2_RUNNER_CHANGED")
-    key = json.loads((tmp / "input.json").read_bytes())["modelops_client_key"]
+    if not shared:
+        key = json.loads((tmp / "input.json").read_bytes())["modelops_client_key"]
     require(sha(key.encode()) == key_hash, "CLIENT_CHANGED")
     run = Run(key_hash)
     command = docker_command(cid)
@@ -162,6 +179,9 @@ def main():
     require(mode == "handoff" and len(extra) == 3, "HANDOFF_CONTEXT")
     consumed, start, evidence = extra
     observer = run.bind(fast, r5, r4, io, source, expected, key, consumed)
+    if shared:
+        observer.fast.last.update(state["last"])
+        observer.preflight_seconds = state["spent"]
     marker = observer.marker.path.read_text().splitlines()
     require(marker[2] == "evidence="+evidence and Path(evidence).parent == out
             and Path(evidence).resolve() == Path(evidence), "MARKER_CONTEXT")
@@ -176,7 +196,8 @@ def main():
 
     observer.marker.check()
     elapsed = time.monotonic()-float(start)
-    require(0 <= elapsed < 5, "RECHECK_EXPIRED")
+    require(0 <= elapsed < 5 and (not shared or time.monotonic()-state["end"] < 5),
+            "RECHECK_EXPIRED")
     supervise(command, payload, run, observer, forward)
     require(prior(out) == key_hash, "PRIOR_CHANGED")
     print("E3D_SUPERVISED_HANDOFF: COMPLETE")

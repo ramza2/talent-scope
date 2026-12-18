@@ -161,6 +161,9 @@ class Run:
                     and observer.policy_pin == (1, None, None, None), "PREFLIGHT_BINDING")
             observer.marker.check()
             session = Session(observer)
+            session.waited = getattr(observer, "preflight_seconds", 0.0)
+            require(guard.number(session.waited, 0, guard.TOTAL_WAIT)
+                    and session.waited < guard.TOTAL_WAIT, "WAIT_BUDGET_EXHAUSTED")
             self._pump(session, reader, writer, evidence)
             observer.marker.check()
             require(session.sent[guard.ALIASES[0]] > 0 and not session.latched
