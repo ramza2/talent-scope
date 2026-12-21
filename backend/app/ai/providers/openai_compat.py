@@ -11,6 +11,7 @@ from urllib.parse import urlparse, urlsplit
 import httpx
 
 from app.ai.providers.errors import AIProviderError
+from app.ai.providers.isolated_trace import capture_completion
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,7 @@ def post_chat_completions(
         raise AIProviderError("AI provider returned unexpected JSON shape")
 
     meta = completion_response_meta(data, fallback_model=payload.get("model"))
+    capture_completion(meta)
     logger.info(
         "ai_completion_meta model=%s finish_reason=%s prompt_tokens=%s "
         "completion_tokens=%s total_tokens=%s context=%s",

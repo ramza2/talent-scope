@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.ai.providers.model_capabilities import ModelCapabilities
@@ -568,3 +569,76 @@ def pack_phase_source_chunks(
 
 # Backward-compatible alias used by the PROJECT adaptive path.
 plan_project_source_chunks = plan_phase_source_chunks
+
+
+def isolated_core_risk(budget: PromptChatBudget) -> bool:
+    """Conservative planning trigger only. Never infer token counts from characters."""
+    # Keep all verified reserves. A 1:1 prompt/output target is a planning
+    # heuristic for dense inputs, never a prediction of the model's output.
+    input_limit = budget.context_window - budget.safety_margin_tokens - budget.output_reserve_tokens
+    target = min(input_limit, budget.max_completion_tokens)
+    return not budget.fits or budget.prompt_tokens > target
+
+
+def plan_isolated_core(
+    blocks: str,
+    root: PromptChatBudget,
+    *,
+    measure: Callable[[str], PromptChatBudget],
+    max_calls: int,
+    max_depth: int,
+) -> list[tuple[str, int]]:
+    """Plan all leaves before chat. Retain headers, page markers and complete lines.
+
+    No speculative chat, weakened reserve, or fallback on a failed measurement.
+    Return (text, depth) in source order. Planning snapshots never authorize sending.
+    """
+    if max_calls < 1 or max_depth < 0 or not blocks.strip():
+        raise ValueError("CORE_PLAN_LIMIT")
+    # One immutable source per plan. Reuse exact planning measurements only.
+    seen = {blocks: root}
+
+    def budget(text):
+        if text not in seen:
+            seen[text] = measure(text)
+        return seen[text]
+
+    def children(text, body_allowed):
+        docs = split_document_blocks(text)
+        if len(docs) > 1:
+            return docs, True
+        pages = split_block_by_pages(text)
+        if len(pages) > 1:
+            return pages, True
+        header, sep, body = text.partition("content:\n")
+        if not sep or not body_allowed:
+            return [], False
+        header += sep
+        match = _LEADING_PAGE_MARKER_RE.match(body)
+        if match:
+            header += match.group()
+            body = body[match.end():]
+        # No synthetic page numbers or arbitrary cuts through a source row.
+        lo, hi = len(body) - len(body.lstrip()), len(body.rstrip())
+        cuts = [m.end() for m in re.finditer("\n", body) if lo < m.end() < hi]
+        if not cuts:
+            return [], False
+        cut = min(cuts, key=lambda i: abs(len(body) - 2 * i))
+        return [header + body[:cut], header + body[cut:]], False
+
+    pending = [(blocks, 0, True)]
+    leaves = []
+    while pending:
+        text, depth, allow_body = pending.pop()
+        current = budget(text)
+        if isolated_core_risk(current) and depth < max_depth:
+            parts, structural = children(text, allow_body or not current.fits)
+            slots = max_calls - len(leaves) - len(pending)
+            if parts and len(parts) <= slots:
+                # One preventive body cut per page. Further cuts require a real overflow.
+                pending.extend((part, depth + 1, structural) for part in reversed(parts))
+                continue
+        if not current.fits or len(leaves) >= max_calls:
+            raise ValueError("CORE_PLAN_EXHAUSTED")
+        leaves.append((text, depth))
+    return leaves

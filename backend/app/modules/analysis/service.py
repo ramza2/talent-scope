@@ -127,7 +127,10 @@ from app.modules.analysis.docx_native_relation_grounding import (
     assemble_row_relations, classify_native_batches,
 )
 from app.modules.analysis.execution_guard import AnalysisAttemptSuperseded, lock_current_attempt
+from app.ai.providers.isolated_trace import IsolatedTrace
 from app.modules.analysis.token_budget import (
+    isolated_core_risk,
+    plan_isolated_core,
     PromptChatBudget,
     compute_prompt_chat_budget,
     pack_phase_source_chunks,
@@ -357,9 +360,15 @@ class AnalysisService:
         settings: Settings | None = None,
         llm: LLMProvider | None = None,
         vlm: VLMProvider | None = None,
+        isolated_trace: IsolatedTrace | None = None,
     ) -> None:
+        self.isolated_trace = isolated_trace
         self.db = db
         self.settings = settings or get_settings()
+        if isolated_trace is not None and (
+            self.settings.app_env != "test" or self.settings.embedding_enabled is not False
+        ):
+            raise ValueError("ISOLATED_SETTINGS_REQUIRED")
         self.storage = storage or get_object_storage()
         self.repo = AnalysisRepository(db)
         self.llm = llm or OpenAICompatibleLLMProvider(self.settings)
@@ -1960,7 +1969,8 @@ class AnalysisService:
         )
 
         call_count = 0
-        recovery_budget = 1
+        trace = getattr(self, "isolated_trace", None)
+        recovery_budget = 0 if trace is not None else 1
         project_split_calls = 0
         core_split_calls = 0
         token_count_calls = 0
@@ -1975,7 +1985,11 @@ class AnalysisService:
         def _refresh_capabilities(*, reason: str) -> ModelCapabilities:
             nonlocal capabilities, last_token_count
             previous = capabilities
-            caps = fetch_model_capabilities(self.settings)
+            if trace is None:
+                caps = fetch_model_capabilities(self.settings)
+            else:
+                with trace.call("capabilities", {}):
+                    caps = fetch_model_capabilities(self.settings)
             if capabilities_route_changed(previous, caps):
                 logger.info(
                     "analysis capability rebudget analysis_run_id=%s reason=%s "
@@ -2007,7 +2021,9 @@ class AnalysisService:
         ) -> PromptChatBudget:
             """Exact /v1/token-count + ratio budget. Never guesses tokens."""
             nonlocal last_token_count, token_count_calls
-            max_attempts = max(1, int(self.settings.analysis_token_count_max_attempts))
+            max_attempts = 1 if trace is not None else max(
+                1, int(self.settings.analysis_token_count_max_attempts)
+            )
             enable_thinking = self.settings.analysis_llm_enable_thinking
             last_error: Exception | None = None
             for attempt in range(1, max_attempts + 1):
@@ -2015,7 +2031,10 @@ class AnalysisService:
                 if force_recount or attempt > 1:
                     _refresh_capabilities(reason=f"token_count_{phase}")
                 try:
-                    count = self.llm.count_prompt_tokens(
+                    count_tokens = self.llm.count_prompt_tokens
+                    if trace is not None:
+                        count_tokens = trace.wrap("token_count", count_tokens)
+                    count = count_tokens(
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         log_context={
@@ -2101,6 +2120,8 @@ class AnalysisService:
             precounted_budget: PromptChatBudget | None = None,
         ) -> dict[str, Any]:
             nonlocal call_count, project_split_calls, core_split_calls, last_token_count
+            if trace is not None and recovery_retry:
+                raise AIProviderError("ISOLATED_RECOVERY_FORBIDDEN")
             if count_toward_staged_budget and call_count >= 3:
                 raise AIProviderError("staged extraction exceeded LLM call budget")
             if count_toward_project_split:
@@ -2180,7 +2201,10 @@ class AnalysisService:
                 max_completion_tokens = budget.max_completion_tokens
 
             try:
-                raw = self.llm.complete_json(
+                complete = self.llm.complete_json
+                if trace is not None:
+                    complete = trace.wrap(phase, complete)
+                raw = complete(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     max_completion_tokens=max_completion_tokens,
@@ -2236,7 +2260,9 @@ class AnalysisService:
                         ),
                     },
                 )
-            except AIResponseTruncatedError:
+            except AIResponseTruncatedError as exc:
+                if trace is not None:
+                    raise AIProviderError("ISOLATED_TRUNCATION") from exc
                 # length / overflow → discard prior count for next attempt.
                 last_token_count = None
                 raise
@@ -3001,6 +3027,32 @@ class AnalysisService:
                 )
             except AIProviderError as exc:
                 raise InsufficientCandidateError() from exc
+
+            if trace is not None and isolated_core_risk(root_budget):
+                # This plan is advisory. _phase_call remeasures every leaf immediately
+                # before Chat and still charges the existing CORE split counter.
+                plan = plan_isolated_core(
+                    aliased_blocks, root_budget,
+                    measure=lambda text: _core_budget_for_blocks(
+                        text, recovery_retry=False, force_recount=True
+                    ),
+                    max_calls=int(self.settings.analysis_core_split_max_calls),
+                    max_depth=int(self.settings.analysis_core_split_max_depth),
+                )
+                trace.emit("ISOLATED_CORE_PLAN", {"leaves": len(plan)})
+                if len(plan) > 1:
+                    used_core_adaptive_split = True
+                    chunks = []
+                    for index, (text, depth) in enumerate(plan):
+                        raw = _phase_call(
+                            phase="core", system_prompt=prompt.core_system_prompt,
+                            build_user_prompt=prompt.build_core_user_prompt,
+                            code_catalog_text=core_catalog, recovery_retry=False,
+                            document_blocks_override=text, count_toward_staged_budget=False,
+                            count_toward_core_split=True, split_depth=depth, chunk_index=index,
+                        )
+                        chunks.append(_normalize_core(raw))
+                    return merge_core_chunk_candidates(chunks)
 
             # Budget-fit → try single CORE first pass. length / pre-chat
             # over-budget escalate to adaptive split (no full-source recovery).
