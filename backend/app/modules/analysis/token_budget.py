@@ -580,6 +580,30 @@ def isolated_core_risk(budget: PromptChatBudget) -> bool:
     return not budget.fits or budget.prompt_tokens > target
 
 
+def _isolated_core_children(text, body_allowed):
+    docs = split_document_blocks(text)
+    if len(docs) > 1:
+        return docs, True
+    pages = split_block_by_pages(text)
+    if len(pages) > 1:
+        return pages, True
+    header, sep, body = text.partition("content:\n")
+    if not sep or not body_allowed:
+        return [], False
+    header += sep
+    match = _LEADING_PAGE_MARKER_RE.match(body)
+    if match:
+        header += match.group()
+        body = body[match.end():]
+    # No synthetic page numbers or arbitrary cuts through a source row.
+    lo, hi = len(body) - len(body.lstrip()), len(body.rstrip())
+    cuts = [m.end() for m in re.finditer("\n", body) if lo < m.end() < hi]
+    if not cuts:
+        return [], False
+    cut = min(cuts, key=lambda i: abs(len(body) - 2 * i))
+    return [header + body[:cut], header + body[cut:]], False
+
+
 def plan_isolated_core(
     blocks: str,
     root: PromptChatBudget,
@@ -603,36 +627,13 @@ def plan_isolated_core(
             seen[text] = measure(text)
         return seen[text]
 
-    def children(text, body_allowed):
-        docs = split_document_blocks(text)
-        if len(docs) > 1:
-            return docs, True
-        pages = split_block_by_pages(text)
-        if len(pages) > 1:
-            return pages, True
-        header, sep, body = text.partition("content:\n")
-        if not sep or not body_allowed:
-            return [], False
-        header += sep
-        match = _LEADING_PAGE_MARKER_RE.match(body)
-        if match:
-            header += match.group()
-            body = body[match.end():]
-        # No synthetic page numbers or arbitrary cuts through a source row.
-        lo, hi = len(body) - len(body.lstrip()), len(body.rstrip())
-        cuts = [m.end() for m in re.finditer("\n", body) if lo < m.end() < hi]
-        if not cuts:
-            return [], False
-        cut = min(cuts, key=lambda i: abs(len(body) - 2 * i))
-        return [header + body[:cut], header + body[cut:]], False
-
     pending = [(blocks, 0, True)]
     leaves = []
     while pending:
         text, depth, allow_body = pending.pop()
         current = budget(text)
         if isolated_core_risk(current) and depth < max_depth:
-            parts, structural = children(text, allow_body or not current.fits)
+            parts, structural = _isolated_core_children(text, allow_body or not current.fits)
             slots = max_calls - len(leaves) - len(pending)
             if parts and len(parts) <= slots:
                 # One preventive body cut per page. Further cuts require a real overflow.
@@ -641,4 +642,110 @@ def plan_isolated_core(
         if not current.fits or len(leaves) >= max_calls:
             raise ValueError("CORE_PLAN_EXHAUSTED")
         leaves.append((text, depth))
+    return leaves
+
+
+class IsolatedCorePlanError(ValueError):
+    """A complete, safe pre-chat plan could not be established."""
+
+
+@dataclass(frozen=True)
+class IsolatedCoreLeaf:
+    blocks: str
+    depth: int
+    budget: PromptChatBudget
+    completion_tokens: int
+
+
+def isolated_core_completion_tokens(budget: PromptChatBudget) -> int | None:
+    """Reserve at least the configured output and the exact prompt token count.
+
+    The 1:1 target is the existing preventive heuristic, not an output-length
+    prediction. R6 allocates verified residual context *before* sending rather
+    than falling back to the lower ratio cap or retrying a truncated response.
+    The configured reserve and safety margin never decrease.
+    """
+    if not budget.fits:
+        return None
+    target = max(budget.output_reserve_tokens, budget.prompt_tokens)
+    residual = budget.context_window - budget.prompt_tokens - budget.safety_margin_tokens
+    if target > residual:
+        return None
+    return target
+
+
+def _same_isolated_core_budget_contract(
+    first: PromptChatBudget, second: PromptChatBudget,
+) -> bool:
+    return (
+        not token_count_route_changed(first, second)
+        and first.enable_thinking == second.enable_thinking
+        and first.output_reserve_tokens == second.output_reserve_tokens
+        and first.safety_margin_tokens == second.safety_margin_tokens
+    )
+
+
+def recheck_isolated_core_completion(
+    planned: PromptChatBudget, fresh: PromptChatBudget,
+) -> int:
+    """Fresh count must still match the all-source plan; no fallback or replay."""
+    if (
+        not _same_isolated_core_budget_contract(planned, fresh)
+        or planned.prompt_tokens != fresh.prompt_tokens
+    ):
+        raise IsolatedCorePlanError("CORE_PLAN_DRIFT")
+    limit = isolated_core_completion_tokens(fresh)
+    if limit is None or limit != isolated_core_completion_tokens(planned):
+        raise IsolatedCorePlanError("CORE_PLAN_OUTPUT_UNVERIFIED")
+    return limit
+
+
+def plan_isolated_core_r6(
+    blocks: str,
+    root: PromptChatBudget,
+    *,
+    measure: Callable[[str], PromptChatBudget],
+    max_calls: int,
+    max_depth: int,
+) -> list[IsolatedCoreLeaf]:
+    """Plan every intact source leaf before any Chat, or fail the whole plan.
+
+    R2 could admit a leaf with residual length risk after one preventive split.
+    R6 continues splitting only at document/page/full-line boundaries and only
+    within the existing depth/call limits. Fixed prompt overhead, missing safe
+    boundaries or exhausted slots are a HOLD, not a reason to lower reserves.
+    """
+    if max_calls < 1 or max_depth < 0 or not blocks.strip():
+        raise IsolatedCorePlanError("CORE_PLAN_LIMIT")
+    pending = [(blocks, 0, root)]
+    leaves: list[IsolatedCoreLeaf] = []
+    seen = {blocks: root}
+
+    def budget(text: str) -> PromptChatBudget:
+        if text not in seen:
+            seen[text] = measure(text)
+        current = seen[text]
+        if not _same_isolated_core_budget_contract(root, current):
+            raise IsolatedCorePlanError("CORE_PLAN_DRIFT")
+        return current
+
+    while pending:
+        text, depth, current = pending.pop()
+        limit = isolated_core_completion_tokens(current)
+        if limit is not None:
+            leaves.append(IsolatedCoreLeaf(text, depth, current, limit))
+            continue
+        if depth >= max_depth:
+            raise IsolatedCorePlanError("CORE_PLAN_DEPTH_EXHAUSTED")
+        parts, _ = _isolated_core_children(text, True)
+        if not parts or len(parts) < 2 or any(part == text for part in parts):
+            raise IsolatedCorePlanError("CORE_PLAN_NO_SAFE_BOUNDARY")
+        slots = max_calls - len(leaves) - len(pending)
+        if len(parts) > slots:
+            raise IsolatedCorePlanError("CORE_PLAN_CALLS_EXHAUSTED")
+        children = [(part, depth + 1, budget(part)) for part in parts]
+        pending.extend(reversed(children))
+
+    if not leaves or len(leaves) > max_calls:
+        raise IsolatedCorePlanError("CORE_PLAN_CALLS_EXHAUSTED")
     return leaves

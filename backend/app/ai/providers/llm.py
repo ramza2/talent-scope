@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Protocol
 
 from app.ai.providers.errors import (
@@ -9,6 +11,7 @@ from app.ai.providers.errors import (
     AIResponseTruncatedError,
     AIResponseValidationError,
 )
+from app.ai.providers.isolated_trace import isolated_completion_active
 from app.ai.providers.openai_compat import (
     completion_response_meta,
     extract_message_content,
@@ -84,6 +87,10 @@ class OpenAICompatibleLLMProvider:
             enable_thinking=self.settings.analysis_llm_enable_thinking,
             max_completion_tokens=max_completion_tokens,
         )
+        if isolated_completion_active():
+            # Never salvage a nested object from an incomplete root, even
+            # when a provider incorrectly reports finish_reason=stop.
+            return _parse_isolated_json_dict(content)
         return _parse_json_dict(content, allow_repair=True)
 
     def count_prompt_tokens(
@@ -153,6 +160,32 @@ class OpenAICompatibleLLMProvider:
                 }
             )
         return extract_message_content(data)
+
+
+def _parse_isolated_json_dict(content: str) -> dict:
+    raw = content.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", raw, re.IGNORECASE)
+    if fenced:
+        raw = fenced.group(1)
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON member")
+            result[key] = value
+        return result
+
+    def invalid_constant(_value):
+        raise ValueError("non-JSON constant")
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=invalid_constant)
+    except (ValueError, TypeError):
+        raise AIResponseValidationError("ISOLATED_JSON_ROOT_INVALID") from None
+    if not isinstance(obj, dict):
+        raise AIResponseValidationError("ISOLATED_JSON_ROOT_INVALID")
+    return obj
 
 
 def _parse_json_dict(content: str, *, allow_repair: bool) -> dict:
