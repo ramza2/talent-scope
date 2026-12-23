@@ -75,6 +75,10 @@ jobs:
         working-directory: .
         run: PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s scripts -p 'test_v49e3b_call_guard.py'
 
+      - name: Run V49 E3E R4-R3B classified metrics recovery regression (offline)
+        working-directory: .
+        run: PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s scripts -p 'test_v49e3e_r43b_recovery.py'
+
       - name: Check per-file document type upload contract
         run: python -m pytest -q tests/test_per_file_doc_type_upload_contract.py
 
