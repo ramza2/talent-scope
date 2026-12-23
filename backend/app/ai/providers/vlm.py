@@ -10,7 +10,10 @@ from app.ai.prompts.vlm_transcribe_v1 import (
     VLM_TRANSCRIBE_USER,
 )
 from app.ai.providers.errors import AIProviderError, AIResponseValidationError
-from app.ai.providers.isolated_trace import isolated_completion_active
+from app.ai.providers.isolated_trace import (
+    active_vlm_budget, isolated_completion_active, record_vlm_plan,
+)
+from app.ai.providers.vlm_budget import VLMBudgetHold
 from app.ai.providers.openai_compat import (
     extract_message_content,
     post_chat_completions,
@@ -67,6 +70,17 @@ class OpenAICompatibleVLMProvider:
             "provider": "vlm",
             "image_bytes": len(image_bytes),
         }
+        budget = active_vlm_budget()
+        if budget is not None:
+            if self.settings.app_env != "test" or self.settings.embedding_enabled is not False:
+                raise VLMBudgetHold("VLM_BUDGET_SCOPE")
+            plan = budget.prepare(payload)
+            record_vlm_plan(plan)
+            payload["max_tokens"] = plan.max_tokens
+            # No user text, IDs, images, response bodies or request digests in R9B logs.
+            ctx = {"provider": "vlm", "image_bytes": len(image_bytes),
+                   "prompt_tokens": plan.prompt_tokens, "max_tokens": plan.max_tokens,
+                   "safety_margin": plan.safety_margin}
         data = post_chat_completions(
             base_url=self.settings.vlm_base_url,
             api_key=self.settings.vlm_api_key,
