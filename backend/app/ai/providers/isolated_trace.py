@@ -7,7 +7,10 @@ from app.ai.providers.errors import (
     AIProviderError, AIResponseTruncatedError, AIResponseValidationError,
 )
 
+from app.ai.providers.vlm_budget import VLMBudgetHold, VLMBudgetSession
+
 _active = ContextVar("isolated_completion", default=None)
+_vlm_budget = ContextVar("isolated_vlm_budget", default=None)
 _REASONS = ("length", "stop", "content_filter", "tool_calls", "function_call")
 
 
@@ -28,6 +31,21 @@ def capture_completion(meta):
 def isolated_completion_active(phase=None):
     record = _active.get()
     return record is not None and (phase is None or record.get("phase") == phase)
+
+
+def active_vlm_budget():
+    return _vlm_budget.get()
+
+
+def record_vlm_plan(plan):
+    record = _active.get()
+    if record is None or record.get("phase") != "vlm" or _vlm_budget.get() is None:
+        raise VLMBudgetHold("VLM_BUDGET_SCOPE")
+    record["planned_prompt_tokens"] = plan.prompt_tokens
+    record["planned_max_completion_tokens"] = plan.max_tokens
+    record["planned_safety_margin"] = plan.safety_margin
+    record["planned_context_window"] = plan.route.context_window
+    record["planned_required_output_tokens"] = plan.required_output
 
 
 def _validate_completion(record):
@@ -68,7 +86,10 @@ class IsolatedProviderStop(RuntimeError):
 
 
 class IsolatedTrace:
-    def __init__(self, emit):
+    def __init__(self, emit, *, vlm_budget: VLMBudgetSession | None = None):
+        if vlm_budget is not None and type(vlm_budget) is not VLMBudgetSession:
+            raise TypeError("VLM_BUDGET_SCOPE")
+        self.vlm_budget = vlm_budget
         self.emit = emit
         self.first = None
         self.sequence = 0
@@ -77,6 +98,8 @@ class IsolatedTrace:
     def close(self):
         """Latch a non-provider HOLD without inventing a provider exception."""
         self.closed = True
+        if self.vlm_budget is not None:
+            self.vlm_budget.close()
 
     def wrap(self, phase, provider):
         def invoke(**kwargs):
@@ -97,21 +120,35 @@ class IsolatedTrace:
             record["planned_" + key] = _number(context.get(key))
         self.emit("ISOLATED_CALL_BEGIN", record.copy())
         token = _active.set(record)
+        budget = self.vlm_budget if phase == "vlm" else None
+        budget_token = _vlm_budget.set(budget)
+        previous_attempts = budget.attempts if budget is not None else 0
         try:
             yield
+            if budget is not None and (
+                budget.attempts != previous_attempts + 1 or not budget.completed_attempt
+            ):
+                raise VLMBudgetHold("VLM_GUARD_HANDOFF_UNVERIFIED")
             if phase in ("core", "projects", "vlm"):
                 _validate_completion(record)
         except Exception as exc:
             # Only fixed categories. Even a class name can be externally supplied.
             kind = next((cls.__name__ for cls in (
-                AIResponseTruncatedError, AIResponseValidationError, AIProviderError,
+                AIResponseTruncatedError, AIResponseValidationError, VLMBudgetHold, AIProviderError,
                 TimeoutError, ValueError, TypeError, RuntimeError,
             ) if isinstance(exc, cls)), "OTHER")
             self.first = dict(record, error_type=kind)
+            if budget is not None:
+                self.first["vlm_attempts"] = budget.attempts
+                if isinstance(exc, VLMBudgetHold):
+                    self.first["budget_reason"] = exc.safe_code
             self.close()
             self.emit("ISOLATED_FIRST_FAILURE", self.first.copy())
             raise IsolatedProviderStop(kind) from exc
         else:
+            if budget is not None:
+                record["vlm_attempts"] = budget.attempts
             self.emit("ISOLATED_CALL_OK", record.copy())
         finally:
+            _vlm_budget.reset(budget_token)
             _active.reset(token)

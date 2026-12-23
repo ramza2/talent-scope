@@ -55,7 +55,7 @@ class Child:
         self.failed = False
         self.serial = 0
 
-    def send(self, request, model, signature, invoke):
+    def send(self, request, model, signature, invoke, *, budgeted=False):
         if self.failed or not self.lock.acquire(False):
             self.failed = True
             raise ValueError("CONTROL_BUSY")
@@ -82,7 +82,10 @@ class Child:
                     or not math.isfinite(expiry) or original != binding() or self.failed
                     or not started <= time.monotonic() < min(expiry, started + 45)):
                 raise ValueError("GRANT_INVALID")
-            response = invoke()
+            # R9B opt-in: give the exact existing grant deadline to the
+            # checked send callback so its local token-budget recheck cannot
+            # extend admission freshness. Legacy callbacks remain unchanged.
+            response = invoke(min(expiry, started + 45)) if budgeted else invoke()
             write_frame(self.writer, self.secret, ["DONE", *tag, response.status_code])
             if decode(self.secret, self.reader.readline(513)) != ["ACK", *tag]:
                 raise ValueError("ACK_INVALID")

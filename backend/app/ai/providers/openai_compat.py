@@ -11,7 +11,10 @@ from urllib.parse import urlparse, urlsplit
 import httpx
 
 from app.ai.providers.errors import AIProviderError
-from app.ai.providers.isolated_trace import capture_completion, validate_captured_completion
+from app.ai.providers.isolated_trace import (
+    active_vlm_budget, capture_completion, validate_captured_completion,
+)
+from app.ai.providers.vlm_budget import VLMBudgetHold
 
 logger = logging.getLogger(__name__)
 
@@ -127,12 +130,19 @@ def post_chat_completions(
 ) -> dict[str, Any]:
     """POST chat completions. Never logs API keys or full prompt/response bodies."""
     url = normalize_chat_completions_url(base_url)
+    budget = active_vlm_budget()
+    if budget is not None and not (_is_gateway_origin(base_url) and _is_gateway_origin(url)):
+        raise VLMBudgetHold("VLM_BUDGET_SCOPE")
     headers = _json_headers(api_key, base_url=base_url, request_url=url)
-    ctx = dict(log_context or {})
+    ctx = dict(log_context or {}) if budget is None else {"provider": "vlm"}
     started = time.perf_counter()
     try:
         with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as client:
-            response = client.post(url, headers=headers, json=payload)
+            if budget is None:
+                response = client.post(url, headers=headers, json=payload)
+            else:
+                request = client.build_request("POST", url, headers=headers, json=payload)
+                response = budget.dispatch(request, lambda: client.send(request))
     except httpx.TimeoutException:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning(
@@ -175,6 +185,10 @@ def post_chat_completions(
     meta = completion_response_meta(data, fallback_model=payload.get("model"))
     capture_completion(meta)
     validate_captured_completion()
+    if budget is not None:
+        budget.complete(data)
+        # Successful trace emits only validated bounded numeric metadata.
+        return data
     logger.info(
         "ai_completion_meta model=%s finish_reason=%s prompt_tokens=%s "
         "completion_tokens=%s total_tokens=%s context=%s",
