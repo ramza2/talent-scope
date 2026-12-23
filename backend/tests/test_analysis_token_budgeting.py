@@ -1175,6 +1175,7 @@ def _run_staged(
     settings_kwargs=None,
     caps_fn=None,
     prompt_version: str = "profile-extract-v20",
+    isolated_trace=None,
 ):
     import uuid
     from types import SimpleNamespace
@@ -1303,6 +1304,7 @@ def _run_staged(
     service.repo = repo
     service.settings = settings
     service.llm = llm
+    service.isolated_trace = isolated_trace
     service.db = MagicMock()
     service.storage = MagicMock()
 
@@ -2525,3 +2527,71 @@ def test_service_project_short_leaf_v23_ops_path_preserves_sibling(
     success_bodies = [body for body, _, _ in d1_calls if len(body) <= 140]
     assert success_bodies
     assert all("복구프로젝트-1" in body for body in success_bodies)
+
+# R6 service integration: reuse the existing fake LLM, real staged service,
+# exact synthetic token counts, and existing candidate normalization/merge.
+def test_r6_service_recounts_and_raises_output_before_core_chat(monkeypatch):
+    from app.ai.providers.isolated_trace import IsolatedTrace, capture_completion
+
+    events = []
+    trace = IsolatedTrace(lambda tag, row: events.append((tag, row)))
+
+    def count_fn(*, log_context, **kwargs):
+        n = 3715 if log_context["phase"] == "core" else 1500
+        return _count(prompt_tokens=n, window=8192, routing=1)
+
+    def chat_fn(*, log_context, max_completion_tokens, **kwargs):
+        n = log_context["prompt_tokens"]
+        capture_completion(dict(finish_reason="stop", prompt_tokens=n,
+                                completion_tokens=700, total_tokens=n + 700))
+        if log_context["phase"] == "core":
+            assert max_completion_tokens == 3715
+            assert log_context["recovery_retry"] is False
+            assert len([row for tag, row in events if tag == "ISOLATED_CALL_OK"
+                        and row["phase"] == "token_count"]) >= 2
+            return _core_payload()
+        return _projects_payload()
+
+    llm = _BudgetLLM(count_fn=count_fn, chat_fn=chat_fn)
+    result = _run_staged(monkeypatch, llm, _doc_block(
+        _DOC_A, alias_body="", pages="[PAGE 1]\n" + ("문서A " * 80)),
+        caps_fn=lambda *_a, **_k: _caps_fixed(window=8192), isolated_trace=trace)
+    core = [c for c in llm.chat_calls if c["phase"] == "core"]
+    assert len(core) == 1 and core[0]["max_completion_tokens"] == 3715
+    assert trace.first is None
+    assert result.profile.name
+    assert [row for tag, row in events if tag == "ISOLATED_CORE_PLAN"] == [{"leaves": 1}]
+
+
+def test_r6_service_prechat_drift_blocks_without_chat(monkeypatch):
+    import pytest
+    from app.ai.providers.isolated_trace import IsolatedProviderStop, IsolatedTrace
+
+    events = []
+    trace = IsolatedTrace(lambda tag, row: events.append((tag, row)))
+
+    def count_fn(*, call_index, **kwargs):
+        return _count(prompt_tokens=3715 if call_index == 1 else 3716,
+                      window=8192, routing=1)
+
+    llm = _BudgetLLM(count_fn=count_fn)
+    with pytest.raises(IsolatedProviderStop, match="CORE_PLAN_PRECHAT_HOLD"):
+        _run_staged(monkeypatch, llm, _doc_block(
+            _DOC_A, alias_body="", pages="[PAGE 1]\n" + ("문서A " * 80)),
+            caps_fn=lambda *_a, **_k: _caps_fixed(window=8192), isolated_trace=trace)
+    assert llm.chat_calls == []
+    assert ("ISOLATED_CORE_PLAN_HOLD", {"reason": "CORE_PLAN_DRIFT"}) in events
+
+
+def test_r6_service_unresolved_leaf_holds_whole_plan(monkeypatch):
+    import pytest
+    from app.ai.providers.isolated_trace import IsolatedProviderStop, IsolatedTrace
+
+    trace = IsolatedTrace(lambda *_: None)
+    llm = _BudgetLLM(count_fn=lambda **_: _count(
+        prompt_tokens=3963, window=8192, routing=1))
+    with pytest.raises(IsolatedProviderStop, match="CORE_PLAN_HOLD"):
+        _run_staged(monkeypatch, llm, _doc_block(
+            _DOC_A, alias_body="", pages="[PAGE 1]\n" + ("문서A " * 80)),
+            caps_fn=lambda *_a, **_k: _caps_fixed(window=8192), isolated_trace=trace)
+    assert llm.chat_calls == []

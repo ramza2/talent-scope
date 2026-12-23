@@ -9,7 +9,8 @@ from app.ai.prompts.vlm_transcribe_v1 import (
     VLM_TRANSCRIBE_SYSTEM,
     VLM_TRANSCRIBE_USER,
 )
-from app.ai.providers.errors import AIProviderError
+from app.ai.providers.errors import AIProviderError, AIResponseValidationError
+from app.ai.providers.isolated_trace import isolated_completion_active
 from app.ai.providers.openai_compat import (
     extract_message_content,
     post_chat_completions,
@@ -73,7 +74,10 @@ class OpenAICompatibleVLMProvider:
             timeout_seconds=timeout,
             log_context=ctx,
         )
-        return extract_message_content(data).strip()
+        text = extract_message_content(data).strip()
+        if isolated_completion_active("vlm") and not text:
+            raise AIResponseValidationError("ISOLATED_VLM_EMPTY")
+        return text
 
 
 class FakeVLMProvider:

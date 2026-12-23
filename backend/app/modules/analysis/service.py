@@ -127,10 +127,11 @@ from app.modules.analysis.docx_native_relation_grounding import (
     assemble_row_relations, classify_native_batches,
 )
 from app.modules.analysis.execution_guard import AnalysisAttemptSuperseded, lock_current_attempt
-from app.ai.providers.isolated_trace import IsolatedTrace
+from app.ai.providers.isolated_trace import IsolatedProviderStop, IsolatedTrace
 from app.modules.analysis.token_budget import (
-    isolated_core_risk,
-    plan_isolated_core,
+    IsolatedCorePlanError,
+    plan_isolated_core_r6,
+    recheck_isolated_core_completion,
     PromptChatBudget,
     compute_prompt_chat_budget,
     pack_phase_source_chunks,
@@ -374,7 +375,8 @@ class AnalysisService:
         self.llm = llm or OpenAICompatibleLLMProvider(self.settings)
         self.vlm = vlm or OpenAICompatibleVLMProvider(self.settings)
         self.source_builder = AnalysisSourceBuilder(
-            self.storage, settings=self.settings, vlm=self.vlm
+            self.storage, settings=self.settings, vlm=self.vlm,
+            **({"isolated_trace": isolated_trace} if isolated_trace is not None else {}),
         )
 
     # ------------------------------------------------------------------ create
@@ -890,7 +892,9 @@ class AnalysisService:
         if vlm is not None:
             self.vlm = vlm
             self.source_builder = AnalysisSourceBuilder(
-                self.storage, settings=self.settings, vlm=self.vlm
+                self.storage, settings=self.settings, vlm=self.vlm,
+                **({"isolated_trace": self.isolated_trace}
+                   if getattr(self, "isolated_trace", None) is not None else {}),
             )
 
         claimed = self._claim_and_snapshot(run_id)
@@ -910,6 +914,9 @@ class AnalysisService:
                 list(claimed.documents),
                 log_context={"analysis_run_id": str(run_id)},
             )
+            source_trace = getattr(self, "isolated_trace", None)
+            if source_trace is not None and source_trace.closed:
+                raise IsolatedProviderStop("PROVIDER_CLOSED")
             # Persist successful VLM page text before LLM so retries/search can
             # reuse it even when the analysis later fails.
             if bundle.vlm_transcriptions:
@@ -2194,11 +2201,25 @@ class AnalysisService:
                     chunk_index=chunk_index,
                     force_recount=True,
                 )
-                if not budget.fits:
-                    raise CorePromptOverBudgetError(
-                        "core prompt exceeds token budget before chat"
-                    )
-                max_completion_tokens = budget.max_completion_tokens
+                if trace is not None:
+                    # The plan is not an authorization or a route lease. Recount
+                    # exactly as before; any drift closes this isolated run.
+                    try:
+                        if precounted_budget is None:
+                            raise IsolatedCorePlanError("CORE_PLAN_REQUIRED")
+                        max_completion_tokens = recheck_isolated_core_completion(
+                            precounted_budget, budget,
+                        )
+                    except IsolatedCorePlanError as exc:
+                        trace.close()
+                        trace.emit("ISOLATED_CORE_PLAN_HOLD", {"reason": str(exc)})
+                        raise IsolatedProviderStop("CORE_PLAN_PRECHAT_HOLD") from exc
+                else:
+                    if not budget.fits:
+                        raise CorePromptOverBudgetError(
+                            "core prompt exceeds token budget before chat"
+                        )
+                    max_completion_tokens = budget.max_completion_tokens
 
             try:
                 complete = self.llm.complete_json
@@ -3028,31 +3049,47 @@ class AnalysisService:
             except AIProviderError as exc:
                 raise InsufficientCandidateError() from exc
 
-            if trace is not None and isolated_core_risk(root_budget):
-                # This plan is advisory. _phase_call remeasures every leaf immediately
-                # before Chat and still charges the existing CORE split counter.
-                plan = plan_isolated_core(
-                    aliased_blocks, root_budget,
-                    measure=lambda text: _core_budget_for_blocks(
-                        text, recovery_retry=False, force_recount=True
-                    ),
-                    max_calls=int(self.settings.analysis_core_split_max_calls),
-                    max_depth=int(self.settings.analysis_core_split_max_depth),
-                )
+            if trace is not None:
+                # R6: plan all leaves before the first CORE Chat. Do not fall
+                # through to normal adaptive/recovery paths, even for one leaf.
+                try:
+                    plan = plan_isolated_core_r6(
+                        aliased_blocks, root_budget,
+                        measure=lambda text: _core_budget_for_blocks(
+                            text, recovery_retry=False, force_recount=True
+                        ),
+                        max_calls=int(self.settings.analysis_core_split_max_calls),
+                        max_depth=int(self.settings.analysis_core_split_max_depth),
+                    )
+                except IsolatedCorePlanError as exc:
+                    trace.close()
+                    trace.emit("ISOLATED_CORE_PLAN_HOLD", {"reason": str(exc)})
+                    raise IsolatedProviderStop("CORE_PLAN_HOLD") from exc
                 trace.emit("ISOLATED_CORE_PLAN", {"leaves": len(plan)})
-                if len(plan) > 1:
-                    used_core_adaptive_split = True
-                    chunks = []
-                    for index, (text, depth) in enumerate(plan):
-                        raw = _phase_call(
-                            phase="core", system_prompt=prompt.core_system_prompt,
-                            build_user_prompt=prompt.build_core_user_prompt,
-                            code_catalog_text=core_catalog, recovery_retry=False,
-                            document_blocks_override=text, count_toward_staged_budget=False,
-                            count_toward_core_split=True, split_depth=depth, chunk_index=index,
-                        )
-                        chunks.append(_normalize_core(raw))
-                    return merge_core_chunk_candidates(chunks)
+                for index, leaf in enumerate(plan):
+                    trace.emit("ISOLATED_CORE_PLAN_LEAF", {
+                        "chunk_index": index, "split_depth": leaf.depth,
+                        "prompt_tokens": leaf.budget.prompt_tokens,
+                        "configured_output_reserve": leaf.budget.output_reserve_tokens,
+                        "max_completion_tokens": leaf.completion_tokens,
+                        "safety_margin_tokens": leaf.budget.safety_margin_tokens,
+                        "context_window": leaf.budget.context_window,
+                    })
+                used_core_adaptive_split = len(plan) > 1
+                chunks = []
+                for index, leaf in enumerate(plan):
+                    raw = _phase_call(
+                        phase="core", system_prompt=prompt.core_system_prompt,
+                        build_user_prompt=prompt.build_core_user_prompt,
+                        code_catalog_text=core_catalog, recovery_retry=False,
+                        document_blocks_override=leaf.blocks,
+                        count_toward_staged_budget=len(plan) == 1,
+                        count_toward_core_split=len(plan) > 1,
+                        split_depth=leaf.depth, chunk_index=index,
+                        precounted_budget=leaf.budget,
+                    )
+                    chunks.append(_normalize_core(raw))
+                return merge_core_chunk_candidates(chunks) if len(chunks) > 1 else chunks[0]
 
             # Budget-fit → try single CORE first pass. length / pre-chat
             # over-budget escalate to adaptive split (no full-source recovery).

@@ -11,6 +11,7 @@ from uuid import UUID
 import pymupdf
 
 from app.ai.providers.errors import AIProviderError
+from app.ai.providers.isolated_trace import IsolatedProviderStop, IsolatedTrace
 from app.ai.providers.vlm import VLMProvider
 from app.ai.prompts.vlm_transcribe_table_v2 import VLM_TABLE_BAND_USER
 from app.core.config import Settings, get_settings
@@ -299,10 +300,20 @@ class AnalysisSourceBuilder:
         *,
         settings: Settings | None = None,
         vlm: VLMProvider | None = None,
+        isolated_trace: IsolatedTrace | None = None,
     ) -> None:
         self.storage = storage
         self.settings = settings or get_settings()
         self.vlm = vlm
+        self.isolated_trace = isolated_trace
+
+    def _reject_unverified_vlm(self, calls: int) -> None:
+        """Do not turn a failed post-call coverage check into another AI call."""
+        trace = getattr(self, "isolated_trace", None)
+        if trace is not None and calls > 0:
+            trace.close()
+            trace.emit("ISOLATED_VLM_QUALITY_HOLD", {"reason": "STRUCTURE_UNVERIFIED"})
+            raise IsolatedProviderStop("VLM_STRUCTURE_UNVERIFIED")
 
     def build(
         self,
@@ -437,6 +448,7 @@ class AnalysisSourceBuilder:
                                     if sections is None or not sections[1]:
                                         banded_text = None
                             if kosa_empty_table and banded_text is None:
+                                self._reject_unverified_vlm(calls)
                                 # KOSA p1 work-table crop is validated first.
                                 # The observed scan has no detectable ruling;
                                 # this narrow crop excludes lower project rows.
@@ -493,6 +505,7 @@ class AnalysisSourceBuilder:
                                         if projects is not None:
                                             banded_text += "\n" + projects
                                         else:
+                                            self._reject_unverified_vlm(crop_calls + project_calls)
                                             banded_text = None
                                             suppress_tiles = True
                                 if banded_text is None and not suppress_tiles:
@@ -660,6 +673,8 @@ class AnalysisSourceBuilder:
                 ),
                 transcriptions,
             )
+        except IsolatedProviderStop:
+            raise
         except (AIProviderError, Exception) as exc:
             logger.info(
                 "analysis source build failure document_id=%s err=%s",
@@ -727,17 +742,22 @@ class AnalysisSourceBuilder:
                 if not is_valid_table_band_transcription(
                     cleaned, expected_rows=band.last_row - band.first_row + 1
                 ):
+                    self._reject_unverified_vlm(calls)
                     return None, calls
                 rows = [line.strip().strip("|").strip() for line in cleaned.splitlines()]
                 counts = {len(row.split("|")) for row in rows}
                 if len(counts) != 1:
+                    self._reject_unverified_vlm(calls)
                     return None, calls
                 current = counts.pop()
                 if column_count is not None and column_count != current:
+                    self._reject_unverified_vlm(calls)
                     return None, calls
                 column_count = current
                 outputs.extend(rows)
             return "\n".join(outputs), calls
+        except IsolatedProviderStop:
+            raise
         except Exception as exc:
             logger.info(
                 "analysis table-banding fallback document_id=%s page_no=%s err=%s",
@@ -745,6 +765,7 @@ class AnalysisSourceBuilder:
                 log_context.get("page_no"),
                 type(exc).__name__,
             )
+            self._reject_unverified_vlm(calls)
             return None, calls
 
     def _try_transcribe_kosa_work_table_crop(
@@ -796,7 +817,12 @@ class AnalysisSourceBuilder:
                 user_prompt=prompt,
                 log_context=log_context,
             )
-            return normalize_kosa_cropped_employment_rows(transcribed), calls
+            normalized = normalize_kosa_cropped_employment_rows(transcribed)
+            if normalized is None:
+                self._reject_unverified_vlm(calls)
+            return normalized, calls
+        except IsolatedProviderStop:
+            raise
         except Exception as exc:
             logger.info(
                 "KOSA work-table crop fallback failed document_id=%s page_no=%s err=%s",
@@ -804,6 +830,7 @@ class AnalysisSourceBuilder:
                 log_context.get("page_no"),
                 type(exc).__name__,
             )
+            self._reject_unverified_vlm(calls)
             return None, calls
 
     def _try_transcribe_kosa_project_table_crop(
@@ -854,7 +881,12 @@ class AnalysisSourceBuilder:
                 user_prompt=prompt,
                 log_context=log_context,
             )
-            return normalize_kosa_cropped_project_rows(transcribed), calls
+            normalized = normalize_kosa_cropped_project_rows(transcribed)
+            if normalized is None:
+                self._reject_unverified_vlm(calls)
+            return normalized, calls
+        except IsolatedProviderStop:
+            raise
         except Exception as exc:
             logger.info(
                 "KOSA project-table crop fallback failed document_id=%s page_no=%s err=%s",
@@ -862,6 +894,7 @@ class AnalysisSourceBuilder:
                 log_context.get("page_no"),
                 type(exc).__name__,
             )
+            self._reject_unverified_vlm(calls)
             return None, calls
 
     def _try_transcribe_kosa_empty_page_tiles(
@@ -928,14 +961,18 @@ class AnalysisSourceBuilder:
                 )
                 cleaned = (result or "").strip()
                 if not cleaned or len(cleaned) > 8000:
+                    self._reject_unverified_vlm(calls)
                     return None, calls
                 parts.append(cleaned)
             # Keep original source order and every visible row. Duplicated
             # boundary rows are safer for review than silently lost rows.
             recovered = "\n".join(parts)
             if not is_plausible_kosa_employment_recovery(recovered):
+                self._reject_unverified_vlm(calls)
                 return None, calls
             return recovered, calls
+        except IsolatedProviderStop:
+            raise
         except Exception as exc:
             logger.info(
                 "KOSA page-tile fallback failed document_id=%s page_no=%s err=%s",
@@ -943,6 +980,7 @@ class AnalysisSourceBuilder:
                 log_context.get("page_no"),
                 type(exc).__name__,
             )
+            self._reject_unverified_vlm(calls)
             return None, calls
 
     def _is_image(self, doc: DocumentSnapshot) -> bool:

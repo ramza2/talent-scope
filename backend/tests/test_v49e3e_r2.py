@@ -144,11 +144,14 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.trace.first["error_type"], "AIProviderError")
 
     def test_no_content_or_untrusted_metadata(self):
-        with self.trace.call("projects", {"chunk_index": "PRIVATE"}):
-            capture_completion(dict(finish_reason="PRIVATE", completion_tokens=True,
-                                    total_tokens=-1, prompt_tokens="PRIVATE"))
+        with self.assertRaises(IsolatedProviderStop):
+            with self.trace.call("projects", {"chunk_index": "PRIVATE"}):
+                capture_completion(dict(finish_reason="PRIVATE", completion_tokens=True,
+                                        total_tokens=-1, prompt_tokens="PRIVATE"))
         capture_completion(dict(finish_reason="length"))
         row = self.rows[-1][1]
+        self.assertEqual(self.rows[-1][0], "ISOLATED_FIRST_FAILURE")
+        self.assertEqual(row["error_type"], "AIResponseValidationError")
         self.assertEqual(row["finish_reason"], "unknown")
         self.assertIsNone(row["completion_tokens"])
         self.assertIsNone(row["total_tokens"])
