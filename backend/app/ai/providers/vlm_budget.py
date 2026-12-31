@@ -59,6 +59,10 @@ _HOLD_CODES = frozenset({
     "VLM_ROUTE_DRIFT",
     "VLM_RUNTIME_GENERATION_UNVERIFIED",
     "VLM_BATCH_CALL_LIMIT",
+    "VLM_MM_CAPABILITY_HOLD",
+    "VLM_MM_RESPONSE_INVALID",
+    "VLM_MM_HTTP_FAILED",
+    "VLM_MM_REQUEST_LIMIT",
     "VLM_TOKEN_BREAKDOWN",
 })
 
@@ -291,6 +295,10 @@ class VLMBudgetSession:
     @property
     def attempts(self):
         return self._attempts
+
+    @property
+    def closed(self):
+        return self._closed
 
     @property
     def completed_attempt(self):
