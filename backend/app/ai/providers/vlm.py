@@ -32,6 +32,31 @@ class VLMProvider(Protocol):
     ) -> str: ...
 
 
+def build_vlm_chat_payload(
+    settings: Settings, *, image_bytes: bytes, mime_type: str = "image/png",
+    user_prompt: str | None = None,
+) -> dict:
+    """One exact pre-budget request for measurement and generation."""
+    if not image_bytes:
+        raise AIProviderError("empty image for VLM")
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    return {
+        "model": settings.vlm_model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": VLM_TRANSCRIBE_SYSTEM},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_prompt or VLM_TRANSCRIBE_USER},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            },
+        ],
+    }
+
+
 class OpenAICompatibleVLMProvider:
     """Vision chat completions used only for visible-text transcription."""
 
@@ -46,25 +71,11 @@ class OpenAICompatibleVLMProvider:
         log_context: dict | None = None,
         user_prompt: str | None = None,
     ) -> str:
-        if not image_bytes:
-            raise AIProviderError("empty image for VLM")
+        payload = build_vlm_chat_payload(
+            self.settings, image_bytes=image_bytes, mime_type=mime_type,
+            user_prompt=user_prompt,
+        )
         timeout = float(self.settings.ai_request_timeout_seconds)
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        data_url = f"data:{mime_type};base64,{b64}"
-        payload = {
-            "model": self.settings.vlm_model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": VLM_TRANSCRIBE_SYSTEM},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_prompt or VLM_TRANSCRIBE_USER},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                },
-            ],
-        }
         ctx = {
             **(log_context or {}),
             "provider": "vlm",
